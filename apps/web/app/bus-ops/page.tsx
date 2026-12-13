@@ -22,6 +22,7 @@ import {
   Lock,
   MapPin,
   PauseCircle,
+  Pencil,
   PlayCircle,
   Plus,
   QrCode,
@@ -47,6 +48,7 @@ import {
   BusRouteRecord,
   BusScheduleRuleRecord,
   BusTripRecord,
+  formatHarareTime,
   hhmmToMinutesLocal,
   loadBusDemoState,
   materializePreviewRule,
@@ -130,6 +132,25 @@ export default function BusOperatorPortalPage() {
   const [endRuleTarget, setEndRuleTarget] = useState<BusScheduleRuleRecord | null>(null);
   const [endRuleMode, setEndRuleMode] = useState<'PAUSE_NOW' | 'END_DATE'>('PAUSE_NOW');
   const [endRuleDate, setEndRuleDate] = useState(todayIso(2));
+
+  // Edit Existing Recurring Rule Modal State
+  const [editingRule, setEditingRule] = useState<BusScheduleRuleRecord | null>(null);
+  const [editRuleForm, setEditRuleForm] = useState({
+    name: '',
+    busId: '',
+    defaultConductorId: '',
+    departureTimeLocal: '06:30',
+    recurrenceType: 'DAILY' as 'DAILY' | 'WEEKLY',
+    daysOfWeek: [1, 2, 3, 4, 5, 6, 7],
+    horizonDays: 14,
+    onlineSeatCapOverride: '',
+    returnMode: 'ONE_WAY' as 'ONE_WAY' | 'SAME_DAY_RETURN' | 'NEXT_DAY_RETURN',
+    returnRouteId: '',
+    returnDepartureTimeLocal: '14:00',
+    turnaroundMinutes: 60,
+    applyToFutureTrips: true,
+  });
+  const [savingEditRule, setSavingEditRule] = useState(false);
 
   // Schedule Exception Form
   const [exceptionTargetRuleId, setExceptionTargetRuleId] = useState<string | null>(null);
@@ -270,15 +291,21 @@ export default function BusOperatorPortalPage() {
     const activeRoutes = state.routes.filter((r) => r.isActive);
     if (!newRule.routeId && activeRoutes[0]) {
       const firstRoute = activeRoutes[0];
+      const freeBus = state.buses.find(
+        (b) => b.isActive && !state.scheduleRules.some((r) => r.isActive && r.busId === b.id)
+      );
+      const freeConductor = state.conductors.find(
+        (c) => c.isActive && !state.scheduleRules.some((r) => r.isActive && r.defaultConductorId === c.id)
+      );
       setNewRule((prev) => ({
         ...prev,
         routeId: firstRoute.id,
         returnRouteId: prev.returnRouteId || firstRoute.reverseRouteId || '',
-        busId: prev.busId || state.buses[0]?.id || '',
-        defaultConductorId: prev.defaultConductorId || state.conductors[0]?.id || '',
+        busId: prev.busId || freeBus?.id || state.buses[0]?.id || '',
+        defaultConductorId: prev.defaultConductorId || freeConductor?.id || '',
       }));
     }
-  }, [state.routes, state.buses, state.conductors, newRule.routeId]);
+  }, [state.routes, state.buses, state.conductors, state.scheduleRules, newRule.routeId]);
 
   // Auto-select linked reverse route & suggested return departure time when route/mode/time changes
   const selectedNewRuleRoute = useMemo(
@@ -322,6 +349,170 @@ export default function BusOperatorPortalPage() {
     }
     return warnings;
   }, [newRule.busId, newRule.recurrenceType, newRule.daysOfWeek, newRule.departureTimeLocal, state.scheduleRules, state.buses]);
+
+  // Strict Conductor Double-Booking Check (cannot physically work two overlapping routes simultaneously)
+  const conductorConflictErrors = useMemo(() => {
+    if (!newRule.defaultConductorId) return [];
+    const newDays = new Set<number>(
+      newRule.recurrenceType === 'DAILY' ? [1, 2, 3, 4, 5, 6, 7] : newRule.daysOfWeek
+    );
+    const newStart = hhmmToMinutesLocal(newRule.departureTimeLocal);
+    const newEnd =
+      newRule.returnMode === 'SAME_DAY_RETURN' && newRule.returnDepartureTimeLocal
+        ? hhmmToMinutesLocal(newRule.returnDepartureTimeLocal) + selectedRouteDurationMinutes
+        : newStart + selectedRouteDurationMinutes;
+
+    const cond = state.conductors.find((c) => c.id === newRule.defaultConductorId);
+    const condName = cond ? `${cond.user.firstName} ${cond.user.lastName}`.trim() : 'Selected conductor';
+    const errors: string[] = [];
+
+    for (const r of state.scheduleRules) {
+      if (!r.isActive || r.defaultConductorId !== newRule.defaultConductorId) continue;
+      const exDays = r.recurrenceType === 'DAILY' ? [1, 2, 3, 4, 5, 6, 7] : r.daysOfWeek;
+      if (!exDays.some((d) => newDays.has(d))) continue;
+
+      const exRoute = state.routes.find((rt) => rt.id === r.routeId);
+      const exDur = exRoute?.stops.reduce((m, s) => Math.max(m, Number(s.offsetMinutes) || 0), 0) || 180;
+      const exStart = hhmmToMinutesLocal(r.departureTimeLocal);
+      const exEnd =
+        r.returnMode === 'SAME_DAY_RETURN' && r.returnDepartureTimeLocal
+          ? hhmmToMinutesLocal(r.returnDepartureTimeLocal) + exDur
+          : exStart + exDur;
+
+      if (newStart < exEnd && exStart < newEnd) {
+        errors.push(
+          `${condName} is already assigned to "${r.name}" (${r.departureTimeLocal} CAT) on overlapping days. Select a free conductor, leave unassigned, or add a new conductor first.`
+        );
+      }
+    }
+    return errors;
+  }, [
+    newRule.defaultConductorId,
+    newRule.recurrenceType,
+    newRule.daysOfWeek,
+    newRule.departureTimeLocal,
+    newRule.returnMode,
+    newRule.returnDepartureTimeLocal,
+    selectedRouteDurationMinutes,
+    state.scheduleRules,
+    state.conductors,
+    state.routes,
+  ]);
+
+  // Detect any legacy/existing conductor double-bookings across active rules so operator can fix them with 1 click
+  const existingRuleConductorConflicts = useMemo(() => {
+    const conflicts = new Map<string, string>();
+    const active = state.scheduleRules.filter((r) => r.isActive && r.defaultConductorId);
+    for (let i = 0; i < active.length; i++) {
+      for (let j = i + 1; j < active.length; j++) {
+        const a = active[i];
+        const b = active[j];
+        if (a.defaultConductorId !== b.defaultConductorId) continue;
+        const aDays = new Set<number>(a.recurrenceType === 'DAILY' ? [1, 2, 3, 4, 5, 6, 7] : a.daysOfWeek);
+        const bDays = b.recurrenceType === 'DAILY' ? [1, 2, 3, 4, 5, 6, 7] : b.daysOfWeek;
+        if (!bDays.some((d) => aDays.has(d))) continue;
+
+        const aRoute = state.routes.find((rt) => rt.id === a.routeId);
+        const bRoute = state.routes.find((rt) => rt.id === b.routeId);
+        const aDur = aRoute?.stops.reduce((m, s) => Math.max(m, Number(s.offsetMinutes) || 0), 0) || 180;
+        const bDur = bRoute?.stops.reduce((m, s) => Math.max(m, Number(s.offsetMinutes) || 0), 0) || 180;
+
+        const aStart = hhmmToMinutesLocal(a.departureTimeLocal);
+        const aEnd =
+          a.returnMode === 'SAME_DAY_RETURN' && a.returnDepartureTimeLocal
+            ? hhmmToMinutesLocal(a.returnDepartureTimeLocal) + aDur
+            : aStart + aDur;
+        const bStart = hhmmToMinutesLocal(b.departureTimeLocal);
+        const bEnd =
+          b.returnMode === 'SAME_DAY_RETURN' && b.returnDepartureTimeLocal
+            ? hhmmToMinutesLocal(b.returnDepartureTimeLocal) + bDur
+            : bStart + bDur;
+
+        if (aStart < bEnd && bStart < aEnd) {
+          conflicts.set(a.id, b.name);
+          conflicts.set(b.id, a.name);
+        }
+      }
+    }
+    return conflicts;
+  }, [state.scheduleRules, state.routes]);
+
+  // Turnaround & Conductor Conflict Validation for the Edit Recurring Rule Modal
+  const editRuleRoute = useMemo(
+    () => (editingRule ? state.routes.find((r) => r.id === editingRule.routeId) || null : null),
+    [editingRule, state.routes]
+  );
+
+  const editRuleRouteDuration = useMemo(() => {
+    if (!editRuleRoute) return 180;
+    return editRuleRoute.stops.reduce((m, s) => Math.max(m, Number(s.offsetMinutes) || 0), 0) || 180;
+  }, [editRuleRoute]);
+
+  const editRuleTurnaroundCheck = useMemo(() => {
+    if (!editingRule || editRuleForm.returnMode !== 'SAME_DAY_RETURN') return null;
+    return validatePreviewTurnaround(
+      editRuleForm.departureTimeLocal,
+      editRuleRouteDuration,
+      editRuleForm.returnDepartureTimeLocal,
+      editRuleForm.turnaroundMinutes
+    );
+  }, [
+    editingRule,
+    editRuleForm.returnMode,
+    editRuleForm.departureTimeLocal,
+    editRuleRouteDuration,
+    editRuleForm.returnDepartureTimeLocal,
+    editRuleForm.turnaroundMinutes,
+  ]);
+
+  const editRuleConductorConflicts = useMemo(() => {
+    if (!editingRule || !editRuleForm.defaultConductorId) return [];
+    const editDays = new Set<number>(
+      editRuleForm.recurrenceType === 'DAILY' ? [1, 2, 3, 4, 5, 6, 7] : editRuleForm.daysOfWeek
+    );
+    const editStart = hhmmToMinutesLocal(editRuleForm.departureTimeLocal);
+    const editEnd =
+      editRuleForm.returnMode === 'SAME_DAY_RETURN' && editRuleForm.returnDepartureTimeLocal
+        ? hhmmToMinutesLocal(editRuleForm.returnDepartureTimeLocal) + editRuleRouteDuration
+        : editStart + editRuleRouteDuration;
+
+    const cond = state.conductors.find((c) => c.id === editRuleForm.defaultConductorId);
+    const condName = cond ? `${cond.user.firstName} ${cond.user.lastName}`.trim() : 'Selected conductor';
+    const errors: string[] = [];
+
+    for (const r of state.scheduleRules) {
+      if (r.id === editingRule.id || !r.isActive || r.defaultConductorId !== editRuleForm.defaultConductorId) continue;
+      const exDays = r.recurrenceType === 'DAILY' ? [1, 2, 3, 4, 5, 6, 7] : r.daysOfWeek;
+      if (!exDays.some((d) => editDays.has(d))) continue;
+
+      const exRoute = state.routes.find((rt) => rt.id === r.routeId);
+      const exDur = exRoute?.stops.reduce((m, s) => Math.max(m, Number(s.offsetMinutes) || 0), 0) || 180;
+      const exStart = hhmmToMinutesLocal(r.departureTimeLocal);
+      const exEnd =
+        r.returnMode === 'SAME_DAY_RETURN' && r.returnDepartureTimeLocal
+          ? hhmmToMinutesLocal(r.returnDepartureTimeLocal) + exDur
+          : exStart + exDur;
+
+      if (editStart < exEnd && exStart < editEnd) {
+        errors.push(
+          `${condName} is already assigned to "${r.name}" (${r.departureTimeLocal} CAT) on overlapping days. Choose a free conductor, set to Unassigned, or add a new conductor first.`
+        );
+      }
+    }
+    return errors;
+  }, [
+    editingRule,
+    editRuleForm.defaultConductorId,
+    editRuleForm.recurrenceType,
+    editRuleForm.daysOfWeek,
+    editRuleForm.departureTimeLocal,
+    editRuleForm.returnMode,
+    editRuleForm.returnDepartureTimeLocal,
+    editRuleRouteDuration,
+    state.scheduleRules,
+    state.conductors,
+    state.routes,
+  ]);
 
   // Filtered & Date-Grouped Trips (DEC-19)
   const unassignedUpcomingCount = useMemo(() => {
@@ -522,8 +713,8 @@ export default function BusOperatorPortalPage() {
         persistLocal({ ...state, routes: [...newRoutesToAdd, ...state.routes] });
         flash(
           createReverseRoute
-            ? `Created ${created.name} + reverse route ${newRoutesToAdd[1].name}.`
-            : 'Multi-stop route & USD fare matrix created.'
+            ? `Created ${created.name} + ${newRoutesToAdd[1].name}. Next, add a Recurring Rule with a bus so passengers can book it.`
+            : 'Route created! Next, add a Recurring Rule with a bus so passengers can book it.'
         );
       }
       setNewRouteCode('');
@@ -568,6 +759,11 @@ export default function BusOperatorPortalPage() {
         alert(turnaroundCheck.reason || 'Return departure time is too early for a same-day turnaround.');
         return;
       }
+    }
+
+    if (conductorConflictErrors.length > 0) {
+      alert(conductorConflictErrors[0]);
+      return;
     }
 
     try {
@@ -621,7 +817,7 @@ export default function BusOperatorPortalPage() {
           }`
         );
       }
-      setNewRule((prev) => ({ ...prev, name: '' }));
+      setNewRule((prev) => ({ ...prev, name: '', defaultConductorId: '' }));
     } catch (err: any) {
       alert(err?.response?.data?.message || 'Failed to create schedule rule.');
     }
@@ -755,6 +951,213 @@ export default function BusOperatorPortalPage() {
     }
   };
 
+  const openEditRuleModal = (rule: BusScheduleRuleRecord) => {
+    setEditingRule(rule);
+    setEditRuleForm({
+      name: rule.name,
+      busId: rule.busId,
+      defaultConductorId: rule.defaultConductorId || '',
+      departureTimeLocal: rule.departureTimeLocal,
+      recurrenceType: rule.recurrenceType === 'WEEKLY' ? 'WEEKLY' : 'DAILY',
+      daysOfWeek:
+        rule.recurrenceType === 'DAILY'
+          ? [1, 2, 3, 4, 5, 6, 7]
+          : rule.daysOfWeek.length > 0
+          ? rule.daysOfWeek
+          : [1, 2, 3, 4, 5],
+      horizonDays: rule.horizonDays || 14,
+      onlineSeatCapOverride: rule.onlineSeatCapOverride ? String(rule.onlineSeatCapOverride) : '',
+      returnMode: (rule.returnMode || 'ONE_WAY') as 'ONE_WAY' | 'SAME_DAY_RETURN' | 'NEXT_DAY_RETURN',
+      returnRouteId: rule.returnRouteId || '',
+      returnDepartureTimeLocal: rule.returnDepartureTimeLocal || '14:00',
+      turnaroundMinutes: rule.turnaroundMinutes || 60,
+      applyToFutureTrips: true,
+    });
+  };
+
+  const handleSaveEditRule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingRule || !editRuleForm.name.trim() || !editRuleForm.busId) return;
+
+    if (editRuleForm.returnMode !== 'ONE_WAY') {
+      if (!editRuleForm.returnRouteId) {
+        alert('Select a return route before enabling Same-Day or Next-Day return trips.');
+        return;
+      }
+      if (editRuleForm.returnMode === 'SAME_DAY_RETURN' && editRuleTurnaroundCheck && !editRuleTurnaroundCheck.ok) {
+        alert(editRuleTurnaroundCheck.reason || 'Return departure time is too early for a same-day turnaround.');
+        return;
+      }
+    }
+
+    if (editRuleConductorConflicts.length > 0) {
+      alert(editRuleConductorConflicts[0]);
+      return;
+    }
+
+    setSavingEditRule(true);
+    try {
+      if (!usingPreviewMode) {
+        const res = await apiClient.patch(`/bus/ops/schedules/${editingRule.id}`, {
+          name: editRuleForm.name.trim(),
+          busId: editRuleForm.busId,
+          defaultConductorId: editRuleForm.defaultConductorId || null,
+          departureTimeLocal: editRuleForm.departureTimeLocal,
+          recurrenceType: editRuleForm.recurrenceType,
+          daysOfWeek:
+            editRuleForm.recurrenceType === 'DAILY' ? [1, 2, 3, 4, 5, 6, 7] : editRuleForm.daysOfWeek,
+          horizonDays: Number(editRuleForm.horizonDays) || 14,
+          onlineSeatCapOverride: editRuleForm.onlineSeatCapOverride
+            ? Number(editRuleForm.onlineSeatCapOverride)
+            : null,
+          returnMode: editRuleForm.returnMode,
+          returnRouteId: editRuleForm.returnMode !== 'ONE_WAY' ? editRuleForm.returnRouteId : null,
+          returnDepartureTimeLocal:
+            editRuleForm.returnMode !== 'ONE_WAY' ? editRuleForm.returnDepartureTimeLocal : null,
+          turnaroundMinutes: Number(editRuleForm.turnaroundMinutes) || 60,
+          applyToFutureTrips: editRuleForm.applyToFutureTrips,
+        });
+        await syncData();
+        flash(res.data?.message || 'Recurring rule updated.');
+      } else {
+        const bus = state.buses.find((b) => b.id === editRuleForm.busId);
+        const updatedRule: BusScheduleRuleRecord = {
+          ...editingRule,
+          name: editRuleForm.name.trim(),
+          busId: editRuleForm.busId,
+          defaultConductorId: editRuleForm.defaultConductorId || null,
+          departureTimeLocal: editRuleForm.departureTimeLocal,
+          recurrenceType: editRuleForm.recurrenceType,
+          daysOfWeek:
+            editRuleForm.recurrenceType === 'DAILY' ? [1, 2, 3, 4, 5, 6, 7] : editRuleForm.daysOfWeek,
+          horizonDays: Number(editRuleForm.horizonDays) || 14,
+          onlineSeatCapOverride: editRuleForm.onlineSeatCapOverride
+            ? Number(editRuleForm.onlineSeatCapOverride)
+            : null,
+          returnMode: editRuleForm.returnMode,
+          returnRouteId: editRuleForm.returnMode !== 'ONE_WAY' ? editRuleForm.returnRouteId : null,
+          returnDepartureTimeLocal:
+            editRuleForm.returnMode !== 'ONE_WAY' ? editRuleForm.returnDepartureTimeLocal : null,
+          turnaroundMinutes: Number(editRuleForm.turnaroundMinutes) || 60,
+        };
+
+        const scheduleRules = state.scheduleRules.map((r) => (r.id === editingRule.id ? updatedRule : r));
+        const today = todayIso(0);
+        const conductorChanged = updatedRule.defaultConductorId !== editingRule.defaultConductorId;
+        const busChanged = updatedRule.busId !== editingRule.busId;
+        const capChanged = updatedRule.onlineSeatCapOverride !== editingRule.onlineSeatCapOverride;
+        const outTimeChanged = updatedRule.departureTimeLocal !== editingRule.departureTimeLocal;
+        const retTimeChanged =
+          (updatedRule.returnDepartureTimeLocal || null) !== (editingRule.returnDepartureTimeLocal || null);
+
+        const retRoute = updatedRule.returnRouteId
+          ? state.routes.find((r) => r.id === updatedRule.returnRouteId)
+          : null;
+        const retDur =
+          retRoute?.stops.reduce((m, s) => Math.max(m, Number(s.offsetMinutes) || 0), 0) || editRuleRouteDuration;
+
+        let syncedCount = 0;
+        let protectedCount = 0;
+        const trips = editRuleForm.applyToFutureTrips
+          ? state.trips.map((t) => {
+              if (t.scheduleRuleId !== editingRule.id || t.status !== 'SCHEDULED' || t.serviceDate < today) {
+                return t;
+              }
+              const paidCount = state.tickets.filter(
+                (tk) => tk.tripId === t.id && ['PAID', 'BOARDED'].includes(tk.status)
+              ).length;
+              let nextTrip = { ...t };
+              let changed = false;
+
+              if (conductorChanged) {
+                nextTrip.assignedConductorStaffIds = updatedRule.defaultConductorId
+                  ? [updatedRule.defaultConductorId]
+                  : [];
+                changed = true;
+              }
+              if ((busChanged || capChanged) && bus) {
+                const desiredCap = updatedRule.onlineSeatCapOverride
+                  ? Math.min(bus.totalCapacity, Math.max(1, updatedRule.onlineSeatCapOverride))
+                  : Math.min(bus.totalCapacity, bus.defaultOnlineSeatCap || bus.totalCapacity);
+                nextTrip.busId = bus.id;
+                nextTrip.totalCapacity = bus.totalCapacity;
+                nextTrip.onlineSeatCap = Math.max(paidCount, desiredCap);
+                changed = true;
+              }
+              const isRet = t.legDirection === 'RETURN';
+              const timeChanged = isRet ? retTimeChanged : outTimeChanged;
+              const newHhmm = isRet ? updatedRule.returnDepartureTimeLocal : updatedRule.departureTimeLocal;
+              const legDur = isRet ? retDur : editRuleRouteDuration;
+              if (timeChanged && newHhmm) {
+                if (paidCount > 0) {
+                  protectedCount++;
+                } else {
+                  const depDate = new Date(`${t.serviceDate}T${newHhmm}:00+02:00`);
+                  nextTrip.departureTime = depDate.toISOString();
+                  nextTrip.estimatedArrivalTime = new Date(depDate.getTime() + legDur * 60_000).toISOString();
+                  changed = true;
+                }
+              }
+              if (changed) syncedCount++;
+              return nextTrip;
+            })
+          : state.trips;
+
+        const nextState: BusDemoState = { ...state, scheduleRules, trips };
+        if (updatedRule.isActive) {
+          const added = materializePreviewRule(nextState, updatedRule);
+          if (added.length > 0) {
+            nextState.trips = [...added, ...nextState.trips];
+          }
+        }
+        persistLocal(nextState);
+        flash(
+          `Rule "${updatedRule.name}" updated (${syncedCount} upcoming trip(s) synced${
+            protectedCount > 0 ? `; ${protectedCount} booked departure time(s) protected` : ''
+          }).`
+        );
+      }
+      setEditingRule(null);
+    } catch (err: any) {
+      alert(err?.response?.data?.message || 'Failed to update schedule rule.');
+    } finally {
+      setSavingEditRule(false);
+    }
+  };
+
+  const handleDeleteException = async (
+    ruleId: string,
+    exceptionId: string,
+    exceptionDate: string,
+    exceptionType: string
+  ) => {
+    try {
+      if (!usingPreviewMode) {
+        await apiClient.delete(`/bus/ops/schedules/${ruleId}/exceptions/${exceptionId}`);
+        await syncData();
+      } else {
+        const scheduleRules = state.scheduleRules.map((r) =>
+          r.id === ruleId
+            ? { ...r, exceptions: r.exceptions.filter((ex) => ex.id !== exceptionId) }
+            : r
+        );
+        const today = todayIso(0);
+        const trips =
+          exceptionType === 'SKIP' && exceptionDate >= today
+            ? state.trips.map((t) =>
+                t.scheduleRuleId === ruleId && t.serviceDate === exceptionDate && t.status === 'CANCELLED'
+                  ? { ...t, status: 'SCHEDULED' as const }
+                  : t
+              )
+            : state.trips;
+        persistLocal({ ...state, scheduleRules, trips });
+      }
+      flash(`Date exception for ${exceptionDate} removed.`);
+    } catch (err: any) {
+      alert(err?.response?.data?.message || 'Failed to remove date exception.');
+    }
+  };
+
   const handleCreateConductor = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newConductor.firstName || !newConductor.lastName || !newConductor.email) return;
@@ -817,6 +1220,30 @@ export default function BusOperatorPortalPage() {
   const handleAssignConductorToTrip = async (trip: BusTripRecord, staffId: string) => {
     const ids = staffId ? [staffId] : [];
     const applyPaired = Boolean(syncPairedUpdates && trip.pairedTripId);
+
+    // Prevent conductor double-booking on overlapping trips in preview mode
+    if (usingPreviewMode && staffId) {
+      const excluded = new Set<string>([trip.id, ...(trip.pairedTripId ? [trip.pairedTripId] : [])]);
+      const tStart = new Date(trip.departureTime).getTime();
+      const tEnd = trip.estimatedArrivalTime ? new Date(trip.estimatedArrivalTime).getTime() : tStart + 180 * 60_000;
+      const conflictTrip = state.trips.find((other) => {
+        if (excluded.has(other.id)) return false;
+        if (!['SCHEDULED', 'BOARDING', 'DEPARTED'].includes(other.status)) return false;
+        if (!other.assignedConductorStaffIds?.includes(staffId)) return false;
+        const oStart = new Date(other.departureTime).getTime();
+        const oEnd = other.estimatedArrivalTime ? new Date(other.estimatedArrivalTime).getTime() : oStart + 180 * 60_000;
+        return tStart < oEnd && oStart < tEnd;
+      });
+      if (conflictTrip) {
+        const cond = state.conductors.find((c) => c.id === staffId);
+        const route = state.routes.find((r) => r.id === conflictTrip.routeId);
+        alert(
+          `Cannot assign ${cond ? `${cond.user.firstName} ${cond.user.lastName}` : 'this conductor'} — already assigned to ${route?.name || conflictTrip.tripCode} (${formatHarareTime(conflictTrip.departureTime)}) on ${conflictTrip.serviceDate}.`
+        );
+        return;
+      }
+    }
+
     try {
       if (!usingPreviewMode) {
         await apiClient.patch(`/bus/ops/trips/${trip.id}`, {
@@ -848,6 +1275,28 @@ export default function BusOperatorPortalPage() {
     const replacementBus = state.buses.find((b) => b.id === newBusId);
     if (!replacementBus) return;
     const applyPaired = Boolean(syncPairedUpdates && trip.pairedTripId);
+
+    // Prevent bus double-booking on overlapping trips in preview mode
+    if (usingPreviewMode) {
+      const excluded = new Set<string>([trip.id, ...(trip.pairedTripId ? [trip.pairedTripId] : [])]);
+      const tStart = new Date(trip.departureTime).getTime();
+      const tEnd = trip.estimatedArrivalTime ? new Date(trip.estimatedArrivalTime).getTime() : tStart + 180 * 60_000;
+      const conflictTrip = state.trips.find((other) => {
+        if (excluded.has(other.id)) return false;
+        if (!['SCHEDULED', 'BOARDING', 'DEPARTED'].includes(other.status)) return false;
+        if (other.busId !== newBusId) return false;
+        const oStart = new Date(other.departureTime).getTime();
+        const oEnd = other.estimatedArrivalTime ? new Date(other.estimatedArrivalTime).getTime() : oStart + 180 * 60_000;
+        return tStart < oEnd && oStart < tEnd;
+      });
+      if (conflictTrip) {
+        const route = state.routes.find((r) => r.id === conflictTrip.routeId);
+        alert(
+          `Cannot assign Bus ${replacementBus.fleetNumber} — already scheduled on ${route?.name || conflictTrip.tripCode} (${formatHarareTime(conflictTrip.departureTime)}) on ${conflictTrip.serviceDate}.`
+        );
+        return;
+      }
+    }
 
     try {
       if (!usingPreviewMode) {
@@ -1509,18 +1958,11 @@ export default function BusOperatorPortalPage() {
                                 <td className="py-3.5 px-5">
                                   <p className="font-bold text-[#0B192C] font-mono">{trip.tripCode}</p>
                                   <p className="text-slate-500 mt-0.5">
-                                    {new Date(trip.departureTime).toLocaleTimeString([], {
-                                      hour: '2-digit',
-                                      minute: '2-digit',
-                                    })}
+                                    {formatHarareTime(trip.departureTime)}
                                     {trip.estimatedArrivalTime && (
                                       <span className="text-slate-400">
                                         {' '}
-                                        →{' '}
-                                        {new Date(trip.estimatedArrivalTime).toLocaleTimeString([], {
-                                          hour: '2-digit',
-                                          minute: '2-digit',
-                                        })}
+                                        → {formatHarareTime(trip.estimatedArrivalTime)}
                                       </span>
                                     )}
                                   </p>
@@ -1976,6 +2418,13 @@ export default function BusOperatorPortalPage() {
                         </p>
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5 justify-end">
+                        <button
+                          type="button"
+                          onClick={() => openEditRuleModal(rule)}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-[#0B192C] text-[11px] font-bold transition"
+                        >
+                          <Pencil className="w-3 h-3 text-[#008767]" /> Edit
+                        </button>
                         {rule.isActive ? (
                           <>
                             <button
@@ -2009,7 +2458,23 @@ export default function BusOperatorPortalPage() {
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap gap-1.5">
+                    {existingRuleConductorConflicts.has(rule.id) && (
+                      <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-red-50 border border-red-200 text-red-800 text-[11px]">
+                        <span className="inline-flex items-center gap-1.5 font-semibold">
+                          <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                          Conductor conflict with &ldquo;{existingRuleConductorConflicts.get(rule.id)}&rdquo; — cannot work two overlapping routes.
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => openEditRuleModal(rule)}
+                          className="shrink-0 px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white font-bold text-[10px] transition"
+                        >
+                          Reassign
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-1.5">
                       {WEEKDAYS.map((w) => {
                         const active = rule.recurrenceType === 'DAILY' || rule.daysOfWeek.includes(w.id);
                         return (
@@ -2023,20 +2488,38 @@ export default function BusOperatorPortalPage() {
                           </span>
                         );
                       })}
-                      {cond && (
-                        <span className="ml-auto text-[11px] font-semibold text-slate-500">
-                          Default Conductor: <strong>{cond.user.firstName} {cond.user.lastName}</strong>
-                        </span>
-                      )}
+                      <span className="ml-auto text-[11px] font-semibold text-slate-500">
+                        Default Conductor:{' '}
+                        {cond ? (
+                          <strong className={existingRuleConductorConflicts.has(rule.id) ? 'text-red-700' : 'text-[#0B192C]'}>
+                            {cond.user.firstName} {cond.user.lastName}
+                          </strong>
+                        ) : (
+                          <span className="text-amber-700 font-bold">Unassigned</span>
+                        )}
+                      </span>
                     </div>
 
                     {rule.exceptions.length > 0 && (
                       <div className="pt-2 border-t border-slate-100 space-y-1">
                         <p className="text-[10px] font-bold uppercase text-slate-400">Active Date Exceptions</p>
                         {rule.exceptions.map((ex) => (
-                          <div key={ex.id} className="text-[11px] text-amber-800 bg-amber-50 px-2.5 py-1 rounded-lg">
-                            <strong>{ex.exceptionDate}</strong> — {ex.type}
-                            {ex.reason ? ` (${ex.reason})` : ''}
+                          <div
+                            key={ex.id}
+                            className="flex items-center justify-between gap-2 text-[11px] text-amber-800 bg-amber-50 px-2.5 py-1 rounded-lg"
+                          >
+                            <span>
+                              <strong>{ex.exceptionDate}</strong> — {ex.type}
+                              {ex.reason ? ` (${ex.reason})` : ''}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteException(rule.id, ex.id, ex.exceptionDate, ex.type)}
+                              title="Remove this date exception"
+                              className="p-0.5 rounded hover:bg-amber-200/70 text-amber-700 transition"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
                           </div>
                         ))}
                       </div>
@@ -2112,16 +2595,19 @@ export default function BusOperatorPortalPage() {
                     onChange={(e) => setNewRule({ ...newRule, busId: e.target.value })}
                     className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold bg-white"
                   >
-                    {state.buses.map((b) => (
-                      <option key={b.id} value={b.id}>
-                        {b.fleetNumber} ({b.totalCapacity}s)
-                      </option>
-                    ))}
+                    {state.buses.map((b) => {
+                      const activeCount = state.scheduleRules.filter((r) => r.isActive && r.busId === b.id).length;
+                      return (
+                        <option key={b.id} value={b.id}>
+                          {b.fleetNumber} ({b.totalCapacity}s) — {activeCount === 0 ? 'Free' : `${activeCount} active rule${activeCount > 1 ? 's' : ''}`}
+                        </option>
+                      );
+                    })}
                   </select>
                 </div>
               </div>
 
-              {busOverlapWarnings.length > 0 && (
+              {newRule.name.trim().length > 0 && busOverlapWarnings.length > 0 && (
                 <div className="p-3 rounded-2xl bg-amber-50 border border-amber-300 text-amber-900 text-xs space-y-1">
                   <p className="font-bold inline-flex items-center gap-1.5">
                     <AlertTriangle className="w-3.5 h-3.5 text-amber-600" /> Bus Schedule Overlap Notice
@@ -2340,22 +2826,51 @@ export default function BusOperatorPortalPage() {
                 <select
                   value={newRule.defaultConductorId}
                   onChange={(e) => setNewRule({ ...newRule, defaultConductorId: e.target.value })}
-                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold bg-white"
+                  className={`w-full px-3 py-2 rounded-xl border text-xs font-semibold bg-white ${
+                    conductorConflictErrors.length > 0 ? 'border-red-400 bg-red-50/40' : 'border-slate-300'
+                  }`}
                 >
-                  <option value="">Assign Later</option>
+                  <option value="">Assign Later (Unassigned)</option>
                   {state.conductors
                     .filter((c) => c.isActive)
-                    .map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.user.firstName} {c.user.lastName} ({c.employeeCode})
-                      </option>
-                    ))}
+                    .map((c) => {
+                      const activeCount = state.scheduleRules.filter(
+                        (r) => r.isActive && r.defaultConductorId === c.id
+                      ).length;
+                      return (
+                        <option key={c.id} value={c.id}>
+                          {c.user.firstName} {c.user.lastName} ({c.employeeCode || 'COND'}) —{' '}
+                          {activeCount === 0 ? 'Free' : `Busy (${activeCount} rule${activeCount > 1 ? 's' : ''})`}
+                        </option>
+                      );
+                    })}
                 </select>
+
+                {conductorConflictErrors.length > 0 && (
+                  <div className="mt-2 p-3 rounded-2xl bg-red-50 border border-red-200 text-red-700 text-xs space-y-2">
+                    <p className="font-bold inline-flex items-center gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 text-red-600" /> Conductor Double-Booking Blocked
+                    </p>
+                    {conductorConflictErrors.map((err, idx) => (
+                      <p key={idx} className="text-[11px] leading-relaxed">
+                        {err}
+                      </p>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('CONDUCTORS')}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-white border border-red-200 hover:bg-red-100 text-red-700 text-[11px] font-bold transition"
+                    >
+                      <UserPlus className="w-3.5 h-3.5" /> Add a New Conductor
+                    </button>
+                  </div>
+                )}
               </div>
 
               <button
                 type="submit"
-                className="w-full py-3 rounded-xl bg-[#008767] hover:bg-[#007358] text-white font-extrabold text-xs shadow-sm transition"
+                disabled={conductorConflictErrors.length > 0}
+                className="w-full py-3 rounded-xl bg-[#008767] hover:bg-[#007358] disabled:bg-slate-300 text-white font-extrabold text-xs shadow-sm transition"
               >
                 Create Rule &amp; Materialize Trips
               </button>
@@ -3043,6 +3558,340 @@ export default function BusOperatorPortalPage() {
             >
               {endRuleMode === 'PAUSE_NOW' ? 'Pause Rule & Clean Unbooked Trips' : `End Rule After ${endRuleDate}`}
             </button>
+          </form>
+        </div>
+      )}
+
+      {/* Edit Existing Recurring Schedule Rule Modal */}
+      {editingRule && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSaveEditRule}
+            className="bg-white rounded-3xl max-w-lg w-full max-h-[90vh] overflow-y-auto p-6 border border-slate-200 shadow-2xl space-y-4"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <span className="text-[10px] font-bold uppercase px-2.5 py-0.5 rounded-full bg-[#E6F4F1] text-[#008767]">
+                  Edit Schedule Rule
+                </span>
+                <h3 className="font-display font-extrabold text-lg text-[#0B192C] mt-1">
+                  {editingRule.name}
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Route: {editRuleRoute?.name || editingRule.routeId}
+                </p>
+              </div>
+              <button type="button" onClick={() => setEditingRule(null)}>
+                <X className="w-5 h-5 text-slate-500" />
+              </button>
+            </div>
+
+            <div>
+              <label className="text-[11px] font-bold text-slate-500 uppercase block mb-1">Rule Label</label>
+              <input
+                required
+                value={editRuleForm.name}
+                onChange={(e) => setEditRuleForm({ ...editRuleForm, name: e.target.value })}
+                className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="text-[11px] font-bold text-slate-500 uppercase block mb-1">Default Bus</label>
+                <select
+                  value={editRuleForm.busId}
+                  onChange={(e) => setEditRuleForm({ ...editRuleForm, busId: e.target.value })}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold bg-white"
+                >
+                  {state.buses.map((b) => {
+                    const otherCount = state.scheduleRules.filter(
+                      (r) => r.isActive && r.id !== editingRule.id && r.busId === b.id
+                    ).length;
+                    return (
+                      <option key={b.id} value={b.id}>
+                        {b.fleetNumber} ({b.totalCapacity}s) —{' '}
+                        {otherCount === 0 ? 'Free' : `${otherCount} other rule${otherCount > 1 ? 's' : ''}`}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+
+              <div>
+                <label className="text-[11px] font-bold text-slate-500 uppercase block mb-1">
+                  Default Conductor
+                </label>
+                <select
+                  value={editRuleForm.defaultConductorId}
+                  onChange={(e) => setEditRuleForm({ ...editRuleForm, defaultConductorId: e.target.value })}
+                  className={`w-full px-3 py-2 rounded-xl border text-xs font-semibold bg-white ${
+                    editRuleConductorConflicts.length > 0
+                      ? 'border-red-400 bg-red-50/40 text-red-900'
+                      : 'border-slate-300'
+                  }`}
+                >
+                  <option value="">Unassigned (Assign Later)</option>
+                  {state.conductors
+                    .filter((c) => c.isActive || c.id === editRuleForm.defaultConductorId)
+                    .map((c) => {
+                      const otherCount = state.scheduleRules.filter(
+                        (r) => r.isActive && r.id !== editingRule.id && r.defaultConductorId === c.id
+                      ).length;
+                      return (
+                        <option key={c.id} value={c.id}>
+                          {c.user.firstName} {c.user.lastName} ({c.employeeCode || 'COND'}) —{' '}
+                          {otherCount === 0 ? 'Free' : `Busy (${otherCount} rule${otherCount > 1 ? 's' : ''})`}
+                        </option>
+                      );
+                    })}
+                </select>
+              </div>
+            </div>
+
+            {editRuleConductorConflicts.length > 0 && (
+              <div className="p-3 rounded-2xl bg-red-50 border border-red-300 text-red-900 text-xs space-y-2">
+                <p className="font-bold inline-flex items-center gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 text-red-600" /> Conductor Double-Booking Blocked
+                </p>
+                {editRuleConductorConflicts.map((msg, idx) => (
+                  <p key={idx} className="text-[11px]">
+                    {msg}
+                  </p>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingRule(null);
+                    setActiveTab('CONDUCTORS');
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-bold transition"
+                >
+                  <UserPlus className="w-3.5 h-3.5" /> Add a New Conductor
+                </button>
+              </div>
+            )}
+
+            <div className="grid grid-cols-3 gap-3">
+              <div>
+                <label className="text-[11px] font-bold text-slate-500 uppercase block mb-1">Outbound Time</label>
+                <input
+                  type="time"
+                  value={editRuleForm.departureTimeLocal}
+                  onChange={(e) => setEditRuleForm({ ...editRuleForm, departureTimeLocal: e.target.value })}
+                  className="w-full px-2.5 py-2 rounded-xl border border-slate-300 text-xs font-bold"
+                />
+              </div>
+              <div>
+                <label className="text-[11px] font-bold text-slate-500 uppercase block mb-1">Horizon (Days)</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={60}
+                  value={editRuleForm.horizonDays}
+                  onChange={(e) => setEditRuleForm({ ...editRuleForm, horizonDays: Number(e.target.value) })}
+                  className="w-full px-2.5 py-2 rounded-xl border border-slate-300 text-xs font-bold"
+                />
+              </div>
+              <div>
+                <label className="text-[11px] font-bold text-slate-500 uppercase block mb-1">Online Cap</label>
+                <input
+                  type="number"
+                  min={1}
+                  placeholder="Default"
+                  value={editRuleForm.onlineSeatCapOverride}
+                  onChange={(e) => setEditRuleForm({ ...editRuleForm, onlineSeatCapOverride: e.target.value })}
+                  className="w-full px-2.5 py-2 rounded-xl border border-slate-300 text-xs font-bold"
+                />
+              </div>
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-[11px] font-bold text-slate-500 uppercase">Schedule Days</label>
+                <div className="flex gap-1">
+                  {(['DAILY', 'WEEKLY'] as const).map((rt) => (
+                    <button
+                      key={rt}
+                      type="button"
+                      onClick={() =>
+                        setEditRuleForm({
+                          ...editRuleForm,
+                          recurrenceType: rt,
+                          daysOfWeek: rt === 'DAILY' ? [1, 2, 3, 4, 5, 6, 7] : editRuleForm.daysOfWeek,
+                        })
+                      }
+                      className={`px-2 py-0.5 rounded-lg text-[10px] font-bold ${
+                        editRuleForm.recurrenceType === rt
+                          ? 'bg-[#0B192C] text-white'
+                          : 'bg-slate-100 text-slate-500'
+                      }`}
+                    >
+                      {rt}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {editRuleForm.recurrenceType === 'WEEKLY' && (
+                <div className="flex flex-wrap gap-1.5 mt-1.5">
+                  {WEEKDAYS.map((w) => {
+                    const selected = editRuleForm.daysOfWeek.includes(w.id);
+                    return (
+                      <button
+                        key={w.id}
+                        type="button"
+                        onClick={() =>
+                          setEditRuleForm({
+                            ...editRuleForm,
+                            daysOfWeek: selected
+                              ? editRuleForm.daysOfWeek.filter((d) => d !== w.id)
+                              : [...editRuleForm.daysOfWeek, w.id].sort(),
+                          })
+                        }
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition ${
+                          selected
+                            ? 'bg-[#008767] text-white border-[#008767]'
+                            : 'bg-white text-slate-600 border-slate-200'
+                        }`}
+                      >
+                        {w.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className="p-3.5 rounded-2xl bg-[#F8FAFC] border border-slate-200 space-y-3">
+              <label className="text-[11px] font-bold text-slate-600 uppercase flex items-center gap-1.5">
+                <ArrowLeftRight className="w-3.5 h-3.5 text-[#008767]" /> Return Trip Pattern
+              </label>
+              <div className="grid grid-cols-3 gap-1.5">
+                {[
+                  { id: 'ONE_WAY', label: 'One-Way' },
+                  { id: 'SAME_DAY_RETURN', label: 'Same-Day Return' },
+                  { id: 'NEXT_DAY_RETURN', label: 'Next-Day Return' },
+                ].map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => {
+                      const mode = opt.id as 'ONE_WAY' | 'SAME_DAY_RETURN' | 'NEXT_DAY_RETURN';
+                      const suggested = validatePreviewTurnaround(
+                        editRuleForm.departureTimeLocal,
+                        editRuleRouteDuration,
+                        '23:59',
+                        editRuleForm.turnaroundMinutes
+                      ).earliestReturnHhmm;
+                      setEditRuleForm((prev) => ({
+                        ...prev,
+                        returnMode: mode,
+                        returnRouteId: prev.returnRouteId || editRuleRoute?.reverseRouteId || '',
+                        returnDepartureTimeLocal:
+                          mode === 'SAME_DAY_RETURN'
+                            ? prev.returnDepartureTimeLocal || suggested
+                            : mode === 'NEXT_DAY_RETURN'
+                            ? prev.returnDepartureTimeLocal || '06:00'
+                            : prev.returnDepartureTimeLocal,
+                      }));
+                    }}
+                    className={`py-2 px-2 rounded-xl text-[11px] font-bold border transition ${
+                      editRuleForm.returnMode === opt.id
+                        ? 'bg-[#0B192C] text-white border-[#0B192C]'
+                        : 'bg-white text-slate-600 border-slate-200 hover:border-[#008767]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+
+              {editRuleForm.returnMode !== 'ONE_WAY' && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                  <div>
+                    <label className="text-[10px] font-bold text-slate-500 uppercase block mb-1">
+                      Return Route
+                    </label>
+                    <select
+                      value={editRuleForm.returnRouteId}
+                      onChange={(e) => setEditRuleForm({ ...editRuleForm, returnRouteId: e.target.value })}
+                      className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold bg-white"
+                    >
+                      <option value="">Select reverse route...</option>
+                      {state.routes
+                        .filter((r) => r.isActive && r.id !== editingRule.routeId)
+                        .map((r) => (
+                          <option key={r.id} value={r.id}>
+                            {r.name}
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="text-[10px] font-bold text-slate-500 uppercase block mb-1">
+                      Return Time (CAT)
+                    </label>
+                    <input
+                      type="time"
+                      value={editRuleForm.returnDepartureTimeLocal}
+                      onChange={(e) =>
+                        setEditRuleForm({ ...editRuleForm, returnDepartureTimeLocal: e.target.value })
+                      }
+                      className="w-full px-2.5 py-2 rounded-xl border border-slate-300 text-xs font-bold"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {editRuleForm.returnMode === 'SAME_DAY_RETURN' &&
+                editRuleTurnaroundCheck &&
+                !editRuleTurnaroundCheck.ok && (
+                  <p className="text-[11px] font-semibold text-red-700 bg-red-50 border border-red-200 rounded-xl px-3 py-2">
+                    {editRuleTurnaroundCheck.reason}
+                  </p>
+                )}
+            </div>
+
+            <label className="flex items-start gap-2.5 p-3 rounded-2xl bg-[#E6F4F1]/60 border border-[#008767]/20 text-xs cursor-pointer">
+              <input
+                type="checkbox"
+                checked={editRuleForm.applyToFutureTrips}
+                onChange={(e) => setEditRuleForm({ ...editRuleForm, applyToFutureTrips: e.target.checked })}
+                className="mt-0.5 rounded text-[#008767]"
+              />
+              <div>
+                <p className="font-bold text-[#0B192C]">Sync changes to upcoming scheduled trips</p>
+                <p className="text-[11px] text-slate-600 mt-0.5">
+                  Updates conductor, bus, and cap across all upcoming trips generated by this rule. Departure times on
+                  trips that already have paid passengers remain protected.
+                </p>
+              </div>
+            </label>
+
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setEditingRule(null)}
+                className="px-4 py-3 rounded-xl border border-slate-200 text-slate-700 font-bold text-xs hover:bg-slate-50 transition"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={
+                  savingEditRule ||
+                  editRuleConductorConflicts.length > 0 ||
+                  Boolean(
+                    editRuleForm.returnMode === 'SAME_DAY_RETURN' &&
+                      editRuleTurnaroundCheck &&
+                      !editRuleTurnaroundCheck.ok
+                  )
+                }
+                className="flex-1 py-3 rounded-xl bg-[#008767] hover:bg-[#007358] disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-extrabold text-xs transition"
+              >
+                {savingEditRule ? 'Saving Changes...' : 'Save Rule Changes'}
+              </button>
+            </div>
           </form>
         </div>
       )}
