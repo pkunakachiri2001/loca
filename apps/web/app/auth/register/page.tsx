@@ -1,14 +1,14 @@
 'use client';
 
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { motion } from 'framer-motion';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { Eye, EyeOff, Mail, Lock, User, Phone, ArrowRight, Loader2, Building2, Briefcase, CheckCircle2 } from 'lucide-react';
+import { Eye, EyeOff, Mail, Lock, User, Phone, ArrowRight, Loader2, Building2, Briefcase, CheckCircle2, Bus, Car } from 'lucide-react';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
-import { useAuthStore } from '@/store/auth';
+import { CustomerPersona, savePersonaForEmail, useAuthStore } from '@/store/auth';
 import { apiClient } from '@/lib/api';
 import { cn } from '@/lib/utils';
 
@@ -19,7 +19,7 @@ const schema = z.object({
   phone: z.string().optional(),
   password: z.string().min(8, 'At least 8 characters'),
   confirmPassword: z.string(),
-  role: z.enum(['CUSTOMER', 'COMPANY_OWNER', 'INSURANCE_AGENT']),
+  role: z.enum(['CUSTOMER', 'COMPANY_OWNER', 'INSURANCE_AGENT', 'BUS_OPERATOR']),
   agreeToTerms: z.boolean().refine((v) => v, 'You must agree to the terms'),
 }).refine((d) => d.password === d.confirmPassword, {
   message: 'Passwords do not match',
@@ -35,12 +35,23 @@ export default function RegisterPage() {
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState('');
   const [partnerOrg, setPartnerOrg] = useState<'ZIMNAT' | 'ZIMRA'>('ZIMNAT');
+  const [customerPersona, setCustomerPersona] = useState<CustomerPersona>('PASSENGER');
   const [pendingApprovalMsg, setPendingApprovalMsg] = useState<string | null>(null);
 
   const { register, handleSubmit, watch, setValue, formState: { errors } } = useForm<FormData>({
     resolver: zodResolver(schema),
     defaultValues: { role: 'CUSTOMER', agreeToTerms: false },
   });
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const from = new URLSearchParams(window.location.search).get('from');
+    if (from === 'import-cover' || from === 'valuation') {
+      setCustomerPersona('IMPORTER');
+    } else if (from === 'buses') {
+      setCustomerPersona('PASSENGER');
+    }
+  }, []);
 
   const selectedRole = watch('role');
 
@@ -57,6 +68,7 @@ export default function RegisterPage() {
         password: data.password,
         role: data.role,
         ...(data.role === 'INSURANCE_AGENT' ? { partnerOrg } : {}),
+        ...(data.role === 'BUS_OPERATOR' ? { partnerOrg: 'Partner Bus Operator' } : {}),
       });
       const payload = res.data.data;
       if (payload?.pendingVerification || !payload?.accessToken) {
@@ -68,9 +80,18 @@ export default function RegisterPage() {
       }
 
       const { user, accessToken } = payload;
-      setAuth(user, accessToken);
+      const enrichedUser =
+        user.role === 'CUSTOMER' ? { ...user, customerPersona } : user;
+      if (user.role === 'CUSTOMER') {
+        savePersonaForEmail(user.email, customerPersona);
+      }
+      setAuth(enrichedUser, accessToken);
       if (user.role === 'COMPANY_OWNER') {
         router.push('/company/register');
+      } else if (user.role === 'CUSTOMER' && customerPersona === 'PASSENGER') {
+        router.push('/buses');
+      } else if (user.role === 'CUSTOMER' && customerPersona === 'IMPORTER') {
+        router.push('/import-cover');
       } else {
         router.push('/dashboard');
       }
@@ -142,41 +163,66 @@ export default function RegisterPage() {
             </Link>
           </p>
 
-          {/* Role selector */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mb-6">
+          {/* Role & Persona selector (BUS_CONDUCTOR is excluded — created by Bus Operators only) */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 mb-6">
             {[
-              { value: 'CUSTOMER', label: 'Simple Dealer', icon: User, desc: 'Import Cover & Bookings' },
-              { value: 'COMPANY_OWNER', label: 'Dealership', icon: Building2, desc: 'Full Transit CRM & Fleet' },
-              { value: 'INSURANCE_AGENT', label: 'Insurer / Partner', icon: Briefcase, desc: 'Zimnat / ZIMRA Portal' },
-            ].map((opt) => (
+              { id: 'PASSENGER', role: 'CUSTOMER' as const, persona: 'PASSENGER' as const, label: 'Bus Passenger', icon: User, desc: 'Bus Tickets & Travel' },
+              { id: 'IMPORTER', role: 'CUSTOMER' as const, persona: 'IMPORTER' as const, label: 'Car Importer', icon: Car, desc: 'Import Cover & Valuation' },
+              { id: 'BUS_OPERATOR', role: 'BUS_OPERATOR' as const, label: 'Bus Company', icon: Bus, desc: 'Routes & Schedules' },
+              { id: 'COMPANY_OWNER', role: 'COMPANY_OWNER' as const, label: 'Car Dealership', icon: Building2, desc: 'Transit CRM & Fleet' },
+              { id: 'INSURANCE_AGENT', role: 'INSURANCE_AGENT' as const, label: 'Insurer / Partner', icon: Briefcase, desc: 'Zimnat / ZIMRA Portal' },
+            ].map((opt) => {
+              const isSelected =
+                opt.role === 'CUSTOMER'
+                  ? selectedRole === 'CUSTOMER' && customerPersona === opt.persona
+                  : selectedRole === opt.role;
+              return (
               <button
-                key={opt.value}
+                key={opt.id}
                 type="button"
-                onClick={() => setValue('role', opt.value as 'CUSTOMER' | 'COMPANY_OWNER' | 'INSURANCE_AGENT')}
+                onClick={() => {
+                  setValue('role', opt.role);
+                  if (opt.persona) setCustomerPersona(opt.persona);
+                }}
                 className={cn(
-                  'text-left p-3.5 rounded-2xl border transition-all',
-                  selectedRole === opt.value
+                  'text-left p-3 rounded-2xl border transition-all',
+                  isSelected
                     ? 'bg-[#E6F4F1] border-[#B2E3D8] shadow-sm'
                     : 'bg-white border-slate-200 hover:border-slate-300'
                 )}
               >
                 <div
                   className={cn(
-                    'w-8 h-8 rounded-xl flex items-center justify-center mb-2.5',
-                    selectedRole === opt.value
+                    'w-8 h-8 rounded-xl flex items-center justify-center mb-2',
+                    isSelected
                       ? 'bg-[#008767] text-white'
                       : 'bg-slate-100 text-slate-500'
                   )}
                 >
                   <opt.icon className="h-4 w-4" />
                 </div>
-                <p className={cn('font-bold text-xs mb-0.5', selectedRole === opt.value ? 'text-[#008767]' : 'text-[#0B192C]')}>
+                <p className={cn('font-bold text-xs mb-0.5', isSelected ? 'text-[#008767]' : 'text-[#0B192C]')}>
                   {opt.label}
                 </p>
                 <p className="text-[11px] text-slate-500">{opt.desc}</p>
               </button>
-            ))}
+              );
+            })}
           </div>
+
+          {selectedRole === 'BUS_OPERATOR' && (
+            <div className="mb-6 p-4 rounded-2xl bg-[#E6F4F1]/70 border border-[#B2E3D8] space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-extrabold text-[#008767]">Bus Operator Verification Required</p>
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white text-[#008767] border border-[#B2E3D8]">
+                  Partner Portal
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-600 leading-relaxed">
+                Bus company accounts are activated by a Famba Administrator. Once approved, you can manage buses, dynamic multi-stop routes, recurring schedules, and create scoped Conductor scanner logins.
+              </p>
+            </div>
+          )}
 
           {selectedRole === 'INSURANCE_AGENT' && (
             <div className="mb-6 p-4 rounded-2xl bg-[#E6F4F1]/70 border border-[#B2E3D8] space-y-2.5">

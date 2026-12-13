@@ -32,7 +32,7 @@ const registerValidation = [
   body('password').isLength({ min: 8 }).withMessage('Password must be at least 8 characters'),
   body('firstName').trim().notEmpty().withMessage('First name is required'),
   body('lastName').trim().notEmpty().withMessage('Last name is required'),
-  body('role').optional().isIn(['CUSTOMER', 'COMPANY_OWNER', 'INSURANCE_AGENT']).withMessage('Invalid role'),
+  body('role').optional().isIn(['CUSTOMER', 'COMPANY_OWNER', 'INSURANCE_AGENT', 'BUS_OPERATOR']).withMessage('Invalid role'),
 ];
 
 const loginValidation = [
@@ -57,10 +57,10 @@ router.post('/register', registerValidation, validate, async (req: Request, res:
   try {
     const { email, password, firstName, lastName, phone, role = 'CUSTOMER', partnerOrg } = req.body;
 
-    // Enforce explicit self-registration role allowlist (never allow self-escalation to ADMIN)
-    const safeRole: 'CUSTOMER' | 'COMPANY_OWNER' | 'INSURANCE_AGENT' =
-      ['CUSTOMER', 'COMPANY_OWNER', 'INSURANCE_AGENT'].includes(role) ? role : 'CUSTOMER';
-    const requiresPartnerApproval = safeRole === 'INSURANCE_AGENT';
+    // Enforce explicit self-registration role allowlist (never allow self-escalation to ADMIN or BUS_CONDUCTOR)
+    const safeRole: 'CUSTOMER' | 'COMPANY_OWNER' | 'INSURANCE_AGENT' | 'BUS_OPERATOR' =
+      ['CUSTOMER', 'COMPANY_OWNER', 'INSURANCE_AGENT', 'BUS_OPERATOR'].includes(role) ? role : 'CUSTOMER';
+    const requiresPartnerApproval = safeRole === 'INSURANCE_AGENT' || safeRole === 'BUS_OPERATOR';
     const initialStatus = requiresPartnerApproval ? 'PENDING_VERIFICATION' : 'ACTIVE';
 
     // Check if user already exists
@@ -93,9 +93,14 @@ router.post('/register', registerValidation, validate, async (req: Request, res:
     // Send verification email (non-blocking)
     emailService.sendVerificationEmail(email, firstName, emailVerifyToken).catch(() => {});
 
-    // Insurer / customs partner accounts require Admin verification before receiving an active session
+    // Insurer / customs & bus operator partner accounts require Admin verification before receiving an active session
     if (requiresPartnerApproval) {
-      const orgLabel = typeof partnerOrg === 'string' && partnerOrg.trim() ? partnerOrg.trim() : 'Zimnat / ZIMRA Partner';
+      const defaultOrgLabel = safeRole === 'BUS_OPERATOR' ? 'Partner Bus Operator' : 'Zimnat / ZIMRA Partner';
+      const orgLabel = typeof partnerOrg === 'string' && partnerOrg.trim() ? partnerOrg.trim() : defaultOrgLabel;
+      const approvalTitle =
+        safeRole === 'BUS_OPERATOR'
+          ? 'New Bus Operator Pending Approval'
+          : 'New Insurer Partner Pending Approval';
       prisma.user
         .findMany({ where: { role: 'ADMIN', status: 'ACTIVE' }, select: { id: true } })
         .then((admins: Array<{ id: string }>) =>
@@ -105,7 +110,7 @@ router.post('/register', registerValidation, validate, async (req: Request, res:
                 data: {
                   userId: admin.id,
                   type: 'SYSTEM',
-                  title: 'New Insurer Partner Pending Approval',
+                  title: approvalTitle,
                   message: `${firstName} ${lastName} (${email}) registered for ${orgLabel} portal access and awaits verification.`,
                   link: '/admin/users',
                 },

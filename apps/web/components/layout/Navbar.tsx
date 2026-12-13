@@ -8,25 +8,34 @@ import {
   Car, Menu, X, ChevronDown, Bell, Settings,
   LayoutDashboard, Building2, Shield, Heart, Bookmark, Gift, LogOut, Compass
 } from 'lucide-react';
-import { useAuthStore } from '@/store/auth';
+import { CustomerPersona, useAuthStore } from '@/store/auth';
 import { cn, getInitials } from '@/lib/utils';
 
 const publicNavLinks = [
   { label: 'Home', href: '/' },
   { label: '🌐 Ecosystem', href: '/ecosystem' },
+  { label: 'Bus Tickets', href: '/buses' },
   { label: 'Vehicle Valuation', href: '/valuation' },
   { label: 'Import Cover', href: '/import-cover' },
   { label: 'Insurance', href: '/insurance' },
   { label: 'Services', href: '/search' },
   { label: 'Live GPS', href: '/tracking' },
-  { label: 'For Providers', href: '/company/register' },
 ];
 
-function getVisibleNavLinks(role?: string) {
+function getVisibleNavLinks(role?: string, customerPersona?: CustomerPersona) {
   switch (role) {
     case 'INSURANCE_AGENT':
       return [
         { label: 'Insurer Portal', href: '/insurance/dashboard' },
+      ];
+    case 'BUS_OPERATOR':
+      return [
+        { label: 'Bus Operations', href: '/bus-ops' },
+        { label: 'Ticket Scanner', href: '/bus/scanner' },
+      ];
+    case 'BUS_CONDUCTOR':
+      return [
+        { label: 'Boarding Scanner', href: '/bus/scanner' },
       ];
     case 'COMPANY_OWNER':
       return [
@@ -36,19 +45,39 @@ function getVisibleNavLinks(role?: string) {
         { label: 'Services', href: '/search' },
         { label: 'Live GPS', href: '/tracking' },
       ];
-    case 'CUSTOMER':
+    case 'CUSTOMER': {
+      const persona = customerPersona || 'PASSENGER';
+      if (persona === 'PASSENGER') {
+        return [
+          { label: 'Bus Tickets', href: '/buses' },
+          { label: 'My Tickets', href: '/dashboard/tickets' },
+          { label: 'Bookings', href: '/dashboard/bookings' },
+          { label: 'Help', href: '/help' },
+        ];
+      }
+      if (persona === 'IMPORTER') {
+        return [
+          { label: 'Home', href: '/' },
+          { label: 'Import Cover', href: '/import-cover' },
+          { label: 'Vehicle Valuation', href: '/valuation' },
+          { label: 'Insurance', href: '/insurance' },
+          { label: 'Services', href: '/search' },
+        ];
+      }
       return [
         { label: 'Home', href: '/' },
         { label: '🌐 Ecosystem', href: '/ecosystem' },
+        { label: 'Bus Tickets', href: '/buses' },
+        { label: 'My Tickets', href: '/dashboard/tickets' },
         { label: 'Import Cover', href: '/import-cover' },
-        { label: 'Insurance', href: '/insurance' },
         { label: 'Vehicle Valuation', href: '/valuation' },
         { label: 'Services', href: '/search' },
-        { label: 'Live GPS', href: '/tracking' },
       ];
+    }
     case 'ADMIN':
       return [
         { label: 'Admin Center', href: '/admin' },
+        { label: 'Bus Ops', href: '/bus-ops' },
         { label: 'Insurer Queue', href: '/insurance/dashboard' },
         { label: 'Users', href: '/admin/users' },
         { label: 'Companies', href: '/admin/companies' },
@@ -65,7 +94,10 @@ export function Navbar() {
   const pathname = usePathname();
   const router = useRouter();
   const { user, isAuthenticated, logout } = useAuthStore();
-  const visibleNavLinks = getVisibleNavLinks(isAuthenticated ? user?.role : undefined);
+  const visibleNavLinks = getVisibleNavLinks(
+    isAuthenticated ? user?.role : undefined,
+    isAuthenticated ? user?.customerPersona : undefined
+  );
 
   useEffect(() => {
     const handleScroll = () => setIsScrolled(window.scrollY > 20);
@@ -88,6 +120,8 @@ export function Navbar() {
     if (user.role === 'ADMIN') return '/admin';
     if (user.role === 'COMPANY_OWNER') return '/company/transit';
     if (user.role === 'INSURANCE_AGENT') return '/insurance/dashboard';
+    if (user.role === 'BUS_OPERATOR') return '/bus-ops';
+    if (user.role === 'BUS_CONDUCTOR') return '/bus/scanner';
     return '/dashboard';
   };
 
@@ -181,23 +215,55 @@ export function Navbar() {
                             </span>
                           </div>
 
-                          {/* Customer / Simple Dealer options */}
+                          {/* Customer options — masked by persona (DEC-18) */}
                           {user.role === 'CUSTOMER' && (
                             <>
-                              <Link href="/dashboard" className="sidebar-link">
-                                <LayoutDashboard className="h-4 w-4 shrink-0" /> Overview Dashboard
-                              </Link>
-                              <Link href="/import-cover" className="sidebar-link">
-                                <Shield className="h-4 w-4 shrink-0" /> Pre-Arrival Cover
-                              </Link>
+                              {(user.customerPersona || 'PASSENGER') !== 'IMPORTER' && (
+                                <>
+                                  <Link href="/buses" className="sidebar-link">
+                                    <Car className="h-4 w-4 shrink-0" /> Book Bus Tickets
+                                  </Link>
+                                  <Link href="/dashboard/tickets" className="sidebar-link">
+                                    <Bookmark className="h-4 w-4 shrink-0" /> My Bus Tickets
+                                  </Link>
+                                </>
+                              )}
+                              {(user.customerPersona || 'PASSENGER') !== 'PASSENGER' && (
+                                <>
+                                  <Link href="/import-cover" className="sidebar-link">
+                                    <Shield className="h-4 w-4 shrink-0" /> Pre-Arrival Cover
+                                  </Link>
+                                  <Link href="/valuation" className="sidebar-link">
+                                    <Compass className="h-4 w-4 shrink-0" /> Vehicle Valuation
+                                  </Link>
+                                </>
+                              )}
                               <Link href="/dashboard/bookings" className="sidebar-link">
-                                <Bookmark className="h-4 w-4 shrink-0" /> My Bookings
-                              </Link>
-                              <Link href="/dashboard/wishlist" className="sidebar-link">
-                                <Heart className="h-4 w-4 shrink-0" /> Saved Wishlist
+                                <LayoutDashboard className="h-4 w-4 shrink-0" /> My Bookings
                               </Link>
                               <Link href="/dashboard/loyalty" className="sidebar-link">
                                 <Gift className="h-4 w-4 shrink-0" /> Loyalty Rewards
+                              </Link>
+                            </>
+                          )}
+
+                          {/* Bus Operator options */}
+                          {user.role === 'BUS_OPERATOR' && (
+                            <>
+                              <Link href="/bus-ops" className="sidebar-link">
+                                <Building2 className="h-4 w-4 shrink-0" /> Bus Operations Portal
+                              </Link>
+                              <Link href="/bus/scanner" className="sidebar-link">
+                                <Compass className="h-4 w-4 shrink-0" /> Ticket Scanner
+                              </Link>
+                            </>
+                          )}
+
+                          {/* Bus Conductor options */}
+                          {user.role === 'BUS_CONDUCTOR' && (
+                            <>
+                              <Link href="/bus/scanner" className="sidebar-link">
+                                <Compass className="h-4 w-4 shrink-0" /> Boarding Scanner
                               </Link>
                             </>
                           )}
