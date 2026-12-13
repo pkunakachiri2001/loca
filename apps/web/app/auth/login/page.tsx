@@ -19,7 +19,10 @@ const schema = z.object({
 type FormData = z.infer<typeof schema>;
 
 const DEMO_ACCOUNTS = [
-  { label: 'Simple Dealer', email: 'john.doe@example.com', role: 'Customer' },
+  { label: 'Bus Passenger', email: 'john.doe@example.com', role: 'Passenger' },
+  { label: 'Car Importer', email: 'importer.tariro@example.com', role: 'Importer' },
+  { label: 'Bus Operator', email: 'ops@intercape-zw.famba.co.zw', role: 'Bus Ops' },
+  { label: 'Conductor', email: 'conductor.tapiwa@famba.co.zw', role: 'Scanner' },
   { label: 'Dealership CRM', email: 'harare.motors@famba.co.zw', role: 'Provider' },
   { label: 'Insurer (Zimnat)', email: 'zimnat.underwriter@famba.co.zw', role: 'Insurer' },
   { label: 'Admin', email: 'admin@famba.co.zw', role: 'Admin' },
@@ -59,6 +62,30 @@ const DEMO_USERS_MAP: Record<string, any> = {
     isEmailVerified: true,
     loyaltyPoints: 0,
   },
+  'ops@intercape-zw.famba.co.zw': {
+    id: 'demo-bus-operator-1',
+    email: 'ops@intercape-zw.famba.co.zw',
+    firstName: 'Blessing',
+    lastName: 'Chikwanda',
+    role: 'BUS_OPERATOR',
+    isEmailVerified: true,
+    loyaltyPoints: 0,
+    company: {
+      id: 'demo-bus-company-1',
+      name: 'ZimExpress Coaches',
+      slug: 'zimexpress-coaches',
+      status: 'VERIFIED',
+    },
+  },
+  'conductor.tapiwa@famba.co.zw': {
+    id: 'demo-bus-conductor-1',
+    email: 'conductor.tapiwa@famba.co.zw',
+    firstName: 'Tapiwa',
+    lastName: 'Ndlovu',
+    role: 'BUS_CONDUCTOR',
+    isEmailVerified: true,
+    loyaltyPoints: 0,
+  },
   'admin@famba.co.zw': {
     id: 'demo-admin-1',
     email: 'admin@famba.co.zw',
@@ -74,8 +101,19 @@ const DEMO_USERS_MAP: Record<string, any> = {
     firstName: 'John',
     lastName: 'Doe',
     role: 'CUSTOMER',
+    customerPersona: 'PASSENGER',
     isEmailVerified: true,
     loyaltyPoints: 50,
+  },
+  'importer.tariro@example.com': {
+    id: 'demo-importer-1',
+    email: 'importer.tariro@example.com',
+    firstName: 'Tariro',
+    lastName: 'Moyo',
+    role: 'CUSTOMER',
+    customerPersona: 'IMPORTER',
+    isEmailVerified: true,
+    loyaltyPoints: 30,
   },
 };
 
@@ -92,29 +130,40 @@ function LoginContent() {
     resolver: zodResolver(schema),
   });
 
-  const getRoleHome = (userRole: string) => {
+  const getRoleHome = (userRole: string, persona?: string) => {
     if (userRole === 'ADMIN') return '/admin';
     if (userRole === 'COMPANY_OWNER') return '/company/transit';
     if (userRole === 'INSURANCE_AGENT') return '/insurance/dashboard';
+    if (userRole === 'BUS_OPERATOR') return '/bus-ops';
+    if (userRole === 'BUS_CONDUCTOR') return '/bus/scanner';
+    if (userRole === 'CUSTOMER') {
+      if (persona === 'IMPORTER') return '/import-cover';
+      if (persona === 'PASSENGER') return '/buses';
+    }
     return '/dashboard';
   };
 
-  const isRedirectAllowedForRole = (path: string, userRole: string) => {
+  const isRedirectAllowedForRole = (path: string, userRole: string, persona?: string) => {
     if (!path.startsWith('/') || path.startsWith('//')) return false;
     if (path.startsWith('/admin')) return userRole === 'ADMIN';
     if (path.startsWith('/company')) return userRole === 'COMPANY_OWNER' || userRole === 'ADMIN';
     if (path.startsWith('/insurance/dashboard')) return userRole === 'INSURANCE_AGENT' || userRole === 'ADMIN';
-    if (path.startsWith('/import-cover')) return userRole === 'CUSTOMER' || userRole === 'ADMIN';
+    if (path.startsWith('/bus-ops')) return userRole === 'BUS_OPERATOR' || userRole === 'ADMIN';
+    if (path.startsWith('/bus/scanner')) return userRole === 'BUS_CONDUCTOR' || userRole === 'BUS_OPERATOR' || userRole === 'ADMIN';
+    if (path.startsWith('/import-cover') || path.startsWith('/valuation')) {
+      if (userRole === 'CUSTOMER' && persona === 'PASSENGER') return false;
+      return userRole === 'CUSTOMER' || userRole === 'COMPANY_OWNER' || userRole === 'ADMIN';
+    }
     if (path.startsWith('/dashboard')) return userRole === 'CUSTOMER';
     return true;
   };
 
-  const handleSuccessRedirect = (userRole: string) => {
+  const handleSuccessRedirect = (userRole: string, persona?: string) => {
     const redirect = searchParams.get('redirect');
-    if (redirect && isRedirectAllowedForRole(redirect, userRole)) {
+    if (redirect && isRedirectAllowedForRole(redirect, userRole, persona)) {
       router.push(redirect);
     } else {
-      router.push(getRoleHome(userRole));
+      router.push(getRoleHome(userRole, persona));
     }
   };
 
@@ -126,14 +175,15 @@ function LoginContent() {
       const { user, accessToken } = res.data.data;
 
       setAuth(user, accessToken);
-      handleSuccessRedirect(user.role);
+      const currentPersona = useAuthStore.getState().user?.customerPersona;
+      handleSuccessRedirect(user.role, currentPersona);
     } catch (err: any) {
       // Local preview fallback if API backend is offline
       const normalizedEmail = data.email.toLowerCase().trim();
       const mockUser = DEMO_USERS_MAP[normalizedEmail];
       if (mockUser && data.password === 'Password123!') {
         setAuth(mockUser, 'demo-token-famba-preview');
-        handleSuccessRedirect(mockUser.role);
+        handleSuccessRedirect(mockUser.role, mockUser.customerPersona);
         return;
       }
 
@@ -234,7 +284,7 @@ function LoginContent() {
         {/* Demo Accounts Helper */}
         <div className="mt-8 pt-6 border-t border-slate-100">
           <p className="text-xs text-center text-slate-400 font-semibold mb-3">Quick Demo Login (1-Click Fill)</p>
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
             {DEMO_ACCOUNTS.map((acc) => (
               <button
                 key={acc.label}

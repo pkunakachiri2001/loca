@@ -7,7 +7,34 @@ import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
 import { apiClient } from '@/lib/api';
 
-export function getRoleHome(role?: string): string {
+export type CustomerPersona = 'PASSENGER' | 'IMPORTER' | 'ALL';
+
+const PERSONA_MAP_KEY = 'famba_customer_personas_v1';
+
+export function getSavedPersonaForEmail(email?: string): CustomerPersona | undefined {
+  if (typeof window === 'undefined' || !email) return undefined;
+  try {
+    const map = JSON.parse(localStorage.getItem(PERSONA_MAP_KEY) || '{}');
+    const val = map[email.toLowerCase().trim()];
+    if (val === 'PASSENGER' || val === 'IMPORTER' || val === 'ALL') return val;
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+export function savePersonaForEmail(email: string | undefined, persona: CustomerPersona): void {
+  if (typeof window === 'undefined' || !email) return;
+  try {
+    const map = JSON.parse(localStorage.getItem(PERSONA_MAP_KEY) || '{}');
+    map[email.toLowerCase().trim()] = persona;
+    localStorage.setItem(PERSONA_MAP_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function getRoleHome(role?: string, customerPersona?: CustomerPersona): string {
   switch (role) {
     case 'ADMIN':
       return '/admin';
@@ -15,7 +42,13 @@ export function getRoleHome(role?: string): string {
       return '/company/transit';
     case 'INSURANCE_AGENT':
       return '/insurance/dashboard';
+    case 'BUS_OPERATOR':
+      return '/bus-ops';
+    case 'BUS_CONDUCTOR':
+      return '/bus/scanner';
     case 'CUSTOMER':
+      if (customerPersona === 'IMPORTER') return '/import-cover';
+      if (customerPersona === 'PASSENGER') return '/buses';
       return '/dashboard';
     default:
       return '/auth/login';
@@ -27,7 +60,8 @@ export interface AuthUser {
   email: string;
   firstName: string;
   lastName: string;
-  role: 'CUSTOMER' | 'COMPANY_OWNER' | 'ADMIN' | 'INSURANCE_AGENT';
+  role: 'CUSTOMER' | 'COMPANY_OWNER' | 'ADMIN' | 'INSURANCE_AGENT' | 'BUS_OPERATOR' | 'BUS_CONDUCTOR';
+  customerPersona?: CustomerPersona;
   avatar?: string;
   phone?: string;
   phoneNumber?: string;
@@ -54,6 +88,7 @@ interface AuthState {
   setUser: (user: AuthUser) => void;
   setHydrated: (hydrated: boolean) => void;
   updateUser: (user: Partial<AuthUser>) => void;
+  setCustomerPersona: (persona: CustomerPersona) => void;
   logout: () => Promise<void>;
   refreshAuth: () => Promise<void>;
 }
@@ -68,12 +103,23 @@ export const useAuthStore = create<AuthState>()(
       isHydrated: false,
 
       setAuth: (user, accessToken) => {
-        set({ user, accessToken, isAuthenticated: true, isHydrated: true });
+        const resolvedPersona =
+          user.role === 'CUSTOMER'
+            ? user.customerPersona || getSavedPersonaForEmail(user.email) || 'PASSENGER'
+            : undefined;
+        const enrichedUser: AuthUser = resolvedPersona ? { ...user, customerPersona: resolvedPersona } : user;
+        if (resolvedPersona) savePersonaForEmail(user.email, resolvedPersona);
+        set({ user: enrichedUser, accessToken, isAuthenticated: true, isHydrated: true });
         apiClient.defaults.headers.common['Authorization'] = `Bearer ${accessToken}`;
       },
 
       setUser: (user) => {
-        set({ user });
+        const current = get().user;
+        const resolvedPersona =
+          user.role === 'CUSTOMER'
+            ? user.customerPersona || current?.customerPersona || getSavedPersonaForEmail(user.email) || 'PASSENGER'
+            : undefined;
+        set({ user: resolvedPersona ? { ...user, customerPersona: resolvedPersona } : user });
       },
 
       setHydrated: (hydrated: boolean) => {
@@ -85,6 +131,13 @@ export const useAuthStore = create<AuthState>()(
         if (current) {
           set({ user: { ...current, ...partialUser } });
         }
+      },
+
+      setCustomerPersona: (persona) => {
+        const current = get().user;
+        if (!current) return;
+        savePersonaForEmail(current.email, persona);
+        set({ user: { ...current, customerPersona: persona } });
       },
 
       logout: async () => {
