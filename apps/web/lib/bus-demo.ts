@@ -205,13 +205,59 @@ export interface BusDemoState {
 const STORAGE_KEY = 'famba_bus_ticketing_preview_v2';
 const CODE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
 
+export const BOOKING_CUTOFF_MINUTES = 15;
+
+/**
+ * Returns YYYY-MM-DD in Africa/Harare (CAT / UTC+02:00) so Zimbabwe bus service dates
+ * stay accurate even if the buyer is abroad (UK, SA, India, US).
+ */
+export function todayHarareIso(offsetDays = 0): string {
+  const shifted = new Date(Date.now() + offsetDays * 86_400_000);
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Harare',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(shifted);
+  const y = parts.find((p) => p.type === 'year')?.value || String(shifted.getUTCFullYear());
+  const m = parts.find((p) => p.type === 'month')?.value || String(shifted.getUTCMonth() + 1).padStart(2, '0');
+  const d = parts.find((p) => p.type === 'day')?.value || String(shifted.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
 export function todayIso(offsetDays = 0): string {
-  const d = new Date();
-  d.setDate(d.getDate() + offsetDays);
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
+  return todayHarareIso(offsetDays);
+}
+
+/**
+ * Formats any departure/arrival ISO timestamp strictly in Africa/Harare (CAT) time
+ * so 06:00 AM CAT never displays as 09:30 AM on a viewer's foreign-timezone laptop.
+ */
+export function formatHarareTime(isoOrDate: string | Date): string {
+  const d = typeof isoOrDate === 'string' ? new Date(isoOrDate) : isoOrDate;
+  if (Number.isNaN(d.getTime())) return '';
+  const t = d.toLocaleTimeString('en-US', {
+    timeZone: 'Africa/Harare',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  });
+  return `${t} CAT`;
+}
+
+/**
+ * Stop-aware booking cutoff: returns true only if the bus has not yet departed
+ * (nor crossed the 15-minute online boarding cutoff) at the passenger's boarding stop.
+ */
+export function isSegmentBookable(
+  departureTimeIso: string,
+  originOffsetMinutes = 0,
+  nowMs = Date.now()
+): boolean {
+  const depMs = new Date(departureTimeIso).getTime();
+  if (Number.isNaN(depMs)) return false;
+  const boardingMs = depMs + (Number(originOffsetMinutes) || 0) * 60_000;
+  return nowMs < boardingMs - BOOKING_CUTOFF_MINUTES * 60_000;
 }
 
 export function generateDemoTicketCode(): string {

@@ -184,6 +184,7 @@ export default function MyBusTicketsPage() {
               tr.id !== ticket.tripId &&
               tr.routeId === origTrip?.routeId &&
               ['SCHEDULED', 'BOARDING'].includes(tr.status) &&
+              new Date(tr.departureTime).getTime() > Date.now() + 15 * 60_000 &&
               (!filterDate || tr.serviceDate === filterDate)
           )
           .sort((a, b) => a.departureTime.localeCompare(b.departureTime))

@@ -62,6 +62,7 @@ const router = Router();
 
 const DEFAULT_HOLD_MINUTES = 10;
 const DEFAULT_RESCHEDULE_CUTOFF_MINUTES = 120;
+const DEFAULT_BOOKING_CUTOFF_MINUTES = 15;
 
 async function getCompanyPaymentConfig(companyId: string) {
   if (!prisma.busPaymentConfig) return null;
@@ -733,6 +734,7 @@ router.get('/trips/search', async (req: Request, res: Response, next: NextFuncti
 
     const now = new Date();
     const matches: any[] = [];
+    let departedCount = 0;
 
     for (const trip of trips) {
       if (!trip.route || trip.route.isActive === false) continue;
@@ -782,6 +784,13 @@ router.get('/trips/search', async (req: Request, res: Response, next: NextFuncti
       const depMs = new Date(trip.departureTime).getTime();
       const boardingTime = new Date(depMs + (Number(originStop.offsetMinutes) || 0) * 60_000);
       const arrivalTime = new Date(depMs + (Number(destStop.offsetMinutes) || 0) * 60_000);
+      const bookingClosesAtMs = boardingTime.getTime() - DEFAULT_BOOKING_CUTOFF_MINUTES * 60_000;
+
+      // Stop-aware booking cutoff: never offer buses that have already departed (or passed 15m cutoff) at the passenger's boarding stop
+      if (now.getTime() >= bookingClosesAtMs) {
+        departedCount++;
+        continue;
+      }
 
       matches.push({
         tripId: trip.id,
@@ -830,7 +839,14 @@ router.get('/trips/search', async (req: Request, res: Response, next: NextFuncti
       });
     }
 
-    res.json({ success: true, data: matches });
+    res.json({
+      success: true,
+      data: matches,
+      meta: {
+        departedCount,
+        bookingCutoffMinutes: DEFAULT_BOOKING_CUTOFF_MINUTES,
+      },
+    });
   } catch (err) {
     next(err);
   }
@@ -969,6 +985,18 @@ router.post(
 
         if (!originStop || !destStop || destStop.stopOrder <= originStop.stopOrder) {
           throw new ApiError(400, 'Invalid origin or destination stop for this route.');
+        }
+
+        const boardingMs =
+          new Date(trip.departureTime).getTime() + (Number(originStop.offsetMinutes) || 0) * 60_000;
+        const cutoffMs = boardingMs - DEFAULT_BOOKING_CUTOFF_MINUTES * 60_000;
+        if (now.getTime() >= cutoffMs) {
+          throw new ApiError(
+            400,
+            now.getTime() >= boardingMs
+              ? `This bus has already departed from ${originStop.cityName}. Please select an upcoming departure.`
+              : `Online booking for ${originStop.cityName} closes ${DEFAULT_BOOKING_CUTOFF_MINUTES} minutes before boarding. Please select a later departure.`
+          );
         }
 
         const fare = (trip.route?.fares || []).find(
@@ -1531,6 +1559,7 @@ router.post(
         const targetTrip = await tx.busTrip.findUnique({
           where: { id: targetTripId },
           include: {
+            route: { include: { stops: true } },
             tickets: { include: { order: { select: { holdExpiresAt: true } } } },
           },
         });
@@ -1540,6 +1569,16 @@ router.post(
         }
         if (targetTrip.routeId !== oldTicket.trip.routeId || targetTrip.companyId !== oldTicket.companyId) {
           throw new ApiError(400, 'Tickets can only be rescheduled to another departure on the same route.');
+        }
+
+        const targetOriginStop = (targetTrip.route?.stops || []).find(
+          (s: any) => s.stopOrder === oldTicket.originStopOrder
+        );
+        const targetBoardingMs =
+          new Date(targetTrip.departureTime).getTime() +
+          (Number(targetOriginStop?.offsetMinutes) || 0) * 60_000;
+        if (Date.now() >= targetBoardingMs - DEFAULT_BOOKING_CUTOFF_MINUTES * 60_000) {
+          throw new ApiError(400, 'Cannot reschedule onto a bus that has already departed or closed boarding.');
         }
 
         const occupancy = (targetTrip.tickets || []).map((t: any) => ({
@@ -2120,11 +2159,15 @@ router.post(
         }
       }
 
-      // Detect potential bus overlap with existing active rules on the same bus
-      const activeBusRules = await prisma.busScheduleRule.findMany({
-        where: { companyId, busId, isActive: true },
-        include: { route: { select: { name: true } } },
-      });
+      // Compute full daily occupied window [startMin, endMin] for this new rule (including same-day return)
+      const newRouteDur =
+        (route.stops || []).reduce((m: number, s: any) => Math.max(m, Number(s.offsetMinutes) || 0), 0) || 180;
+      const newDepMin = hhmmToMinutes(String(departureTimeLocal).trim());
+      const newEndMin =
+        normalizedReturnMode === 'SAME_DAY_RETURN' && returnDepartureTimeLocal
+          ? hhmmToMinutes(String(returnDepartureTimeLocal).trim()) + newRouteDur
+          : newDepMin + newRouteDur;
+
       const newDays = new Set<number>(
         recurrenceType === 'DAILY'
           ? [1, 2, 3, 4, 5, 6, 7]
@@ -2132,7 +2175,56 @@ router.post(
           ? daysOfWeek.map(Number)
           : []
       );
-      const newDepMin = hhmmToMinutes(String(departureTimeLocal).trim());
+
+      // Strict Conductor Double-Booking Guard: a conductor cannot work two overlapping routes simultaneously
+      if (defaultConductorId) {
+        const conductorStaff = await prisma.busStaff.findUnique({
+          where: { id: defaultConductorId },
+          include: { user: { select: { firstName: true, lastName: true } } },
+        });
+        const condName = conductorStaff?.user
+          ? `${conductorStaff.user.firstName} ${conductorStaff.user.lastName}`.trim()
+          : 'Selected conductor';
+
+        const activeCondRules = await prisma.busScheduleRule.findMany({
+          where: { companyId, defaultConductorId, isActive: true },
+          include: { route: { include: { stops: true } } },
+        });
+
+        for (const existingRule of activeCondRules) {
+          const exDays =
+            existingRule.recurrenceType === 'DAILY'
+              ? [1, 2, 3, 4, 5, 6, 7]
+              : Array.isArray(existingRule.daysOfWeek)
+              ? existingRule.daysOfWeek
+              : [];
+          if (!exDays.some((d: number) => newDays.has(d))) continue;
+
+          const exDur =
+            (existingRule.route?.stops || []).reduce(
+              (m: number, s: any) => Math.max(m, Number(s.offsetMinutes) || 0),
+              0
+            ) || 180;
+          const exStart = hhmmToMinutes(existingRule.departureTimeLocal);
+          const exEnd =
+            existingRule.returnMode === 'SAME_DAY_RETURN' && existingRule.returnDepartureTimeLocal
+              ? hhmmToMinutes(existingRule.returnDepartureTimeLocal) + exDur
+              : exStart + exDur;
+
+          if (newDepMin < exEnd && exStart < newEndMin) {
+            throw new ApiError(
+              400,
+              `Conductor ${condName} is already assigned to "${existingRule.name}" (${existingRule.departureTimeLocal} CAT) on overlapping days. Choose another conductor, leave unassigned, or add a new conductor first.`
+            );
+          }
+        }
+      }
+
+      // Detect potential bus overlap with existing active rules on the same bus
+      const activeBusRules = await prisma.busScheduleRule.findMany({
+        where: { companyId, busId, isActive: true },
+        include: { route: { select: { name: true } } },
+      });
       const busOverlapWarnings: string[] = [];
       for (const existingRule of activeBusRules) {
         const exDays =
@@ -2184,6 +2276,345 @@ router.post(
         success: true,
         message: `Schedule rule created and ${materialized.created} upcoming trip(s) materialized.`,
         data: { rule, materialized, busOverlapWarnings },
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+router.patch(
+  '/ops/schedules/:ruleId',
+  authenticate,
+  authorize('BUS_OPERATOR', 'ADMIN'),
+  async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const companyId = await resolveOperatorCompanyId(req);
+      const { ruleId } = req.params;
+      const rule = await prisma.busScheduleRule.findUnique({ where: { id: ruleId } });
+      if (!rule || rule.companyId !== companyId) {
+        throw new ApiError(404, 'Schedule rule not found.');
+      }
+
+      const nextName =
+        req.body.name !== undefined ? String(req.body.name).trim() : rule.name;
+      if (!nextName) {
+        throw new ApiError(400, 'Rule label cannot be empty.');
+      }
+
+      const nextBusId = req.body.busId !== undefined ? String(req.body.busId) : rule.busId;
+      const bus = await prisma.bus.findUnique({ where: { id: nextBusId } });
+      if (!bus || bus.companyId !== companyId) {
+        throw new ApiError(404, 'Selected bus not found for your company.');
+      }
+
+      const route = await prisma.busRoute.findUnique({
+        where: { id: rule.routeId },
+        include: { stops: true },
+      });
+      if (!route || route.companyId !== companyId) {
+        throw new ApiError(404, 'Route not found for this schedule rule.');
+      }
+
+      const nextConductorId =
+        req.body.defaultConductorId !== undefined
+          ? req.body.defaultConductorId
+            ? String(req.body.defaultConductorId)
+            : null
+          : rule.defaultConductorId;
+
+      if (nextConductorId) {
+        const staff = await prisma.busStaff.findUnique({ where: { id: nextConductorId } });
+        if (!staff || staff.companyId !== companyId) {
+          throw new ApiError(404, 'Selected conductor not found for your company.');
+        }
+        if (!staff.isActive) {
+          throw new ApiError(400, 'Cannot assign a suspended conductor. Reactivate them first.');
+        }
+      }
+
+      const nextDepartureTimeLocal =
+        req.body.departureTimeLocal !== undefined
+          ? String(req.body.departureTimeLocal).trim()
+          : rule.departureTimeLocal;
+      const nextRecurrenceType =
+        req.body.recurrenceType !== undefined ? req.body.recurrenceType : rule.recurrenceType;
+      const nextDaysOfWeek =
+        req.body.daysOfWeek !== undefined
+          ? Array.isArray(req.body.daysOfWeek)
+            ? req.body.daysOfWeek.map(Number)
+            : []
+          : Array.isArray(rule.daysOfWeek)
+          ? rule.daysOfWeek
+          : [];
+      const nextHorizonDays =
+        req.body.horizonDays !== undefined
+          ? Math.min(60, Math.max(1, Number(req.body.horizonDays) || 14))
+          : rule.horizonDays;
+      const nextOnlineCapOverride =
+        req.body.onlineSeatCapOverride !== undefined
+          ? req.body.onlineSeatCapOverride
+            ? Number(req.body.onlineSeatCapOverride)
+            : null
+          : rule.onlineSeatCapOverride;
+
+      const rawReturnMode =
+        req.body.returnMode !== undefined ? req.body.returnMode : rule.returnMode || 'ONE_WAY';
+      const normalizedReturnMode =
+        rawReturnMode === 'SAME_DAY_RETURN' || rawReturnMode === 'NEXT_DAY_RETURN'
+          ? rawReturnMode
+          : 'ONE_WAY';
+      const nextTurnaroundMinutes =
+        req.body.turnaroundMinutes !== undefined
+          ? Math.max(15, Number(req.body.turnaroundMinutes) || 60)
+          : Number(rule.turnaroundMinutes || 60);
+
+      let resolvedReturnRouteId: string | null = null;
+      let resolvedReturnTime: string | null = null;
+      const outboundDurationMinutes =
+        (route.stops || []).reduce(
+          (max: number, s: any) => Math.max(max, Number(s.offsetMinutes) || 0),
+          0
+        ) || 180;
+
+      if (normalizedReturnMode !== 'ONE_WAY') {
+        const candidateRetRouteId =
+          req.body.returnRouteId !== undefined
+            ? req.body.returnRouteId
+            : rule.returnRouteId || route.reverseRouteId;
+        if (!candidateRetRouteId) {
+          throw new ApiError(
+            400,
+            'A return route is required when enabling Same-Day or Next-Day return trips.'
+          );
+        }
+        const retRoute = await prisma.busRoute.findUnique({
+          where: { id: candidateRetRouteId },
+          include: { stops: true },
+        });
+        if (!retRoute || retRoute.companyId !== companyId) {
+          throw new ApiError(404, 'Selected return route not found.');
+        }
+        resolvedReturnRouteId = retRoute.id;
+        resolvedReturnTime =
+          req.body.returnDepartureTimeLocal !== undefined
+            ? String(req.body.returnDepartureTimeLocal || '').trim()
+            : rule.returnDepartureTimeLocal || '';
+        if (!resolvedReturnTime) {
+          throw new ApiError(
+            400,
+            'Return departure time (HH:mm) is required for Same-Day or Next-Day return rules.'
+          );
+        }
+        if (normalizedReturnMode === 'SAME_DAY_RETURN') {
+          const check = validateSameDayTurnaround(
+            nextDepartureTimeLocal,
+            outboundDurationMinutes,
+            resolvedReturnTime,
+            nextTurnaroundMinutes
+          );
+          if (!check.ok) {
+            throw new ApiError(400, check.reason || 'Return departure time is too early.');
+          }
+        }
+      }
+
+      // Strict Conductor Double-Booking Guard (excluding this rule itself)
+      const editDays = new Set<number>(
+        nextRecurrenceType === 'DAILY' ? [1, 2, 3, 4, 5, 6, 7] : nextDaysOfWeek
+      );
+      const editDepMin = hhmmToMinutes(nextDepartureTimeLocal);
+      const editEndMin =
+        normalizedReturnMode === 'SAME_DAY_RETURN' && resolvedReturnTime
+          ? hhmmToMinutes(resolvedReturnTime) + outboundDurationMinutes
+          : editDepMin + outboundDurationMinutes;
+
+      if (nextConductorId && rule.isActive) {
+        const conductorStaff = await prisma.busStaff.findUnique({
+          where: { id: nextConductorId },
+          include: { user: { select: { firstName: true, lastName: true } } },
+        });
+        const condName = conductorStaff?.user
+          ? `${conductorStaff.user.firstName} ${conductorStaff.user.lastName}`.trim()
+          : 'Selected conductor';
+
+        const activeCondRules = await prisma.busScheduleRule.findMany({
+          where: { companyId, defaultConductorId: nextConductorId, isActive: true },
+          include: { route: { include: { stops: true } } },
+        });
+
+        for (const existingRule of activeCondRules) {
+          if (existingRule.id === ruleId) continue;
+          const exDays =
+            existingRule.recurrenceType === 'DAILY'
+              ? [1, 2, 3, 4, 5, 6, 7]
+              : Array.isArray(existingRule.daysOfWeek)
+              ? existingRule.daysOfWeek
+              : [];
+          if (!exDays.some((d: number) => editDays.has(d))) continue;
+
+          const exDur =
+            (existingRule.route?.stops || []).reduce(
+              (m: number, s: any) => Math.max(m, Number(s.offsetMinutes) || 0),
+              0
+            ) || 180;
+          const exStart = hhmmToMinutes(existingRule.departureTimeLocal);
+          const exEnd =
+            existingRule.returnMode === 'SAME_DAY_RETURN' && existingRule.returnDepartureTimeLocal
+              ? hhmmToMinutes(existingRule.returnDepartureTimeLocal) + exDur
+              : exStart + exDur;
+
+          if (editDepMin < exEnd && exStart < editEndMin) {
+            throw new ApiError(
+              400,
+              `Conductor ${condName} is already assigned to "${existingRule.name}" (${existingRule.departureTimeLocal} CAT) on overlapping days. Choose another conductor, leave unassigned, or add a new conductor first.`
+            );
+          }
+        }
+      }
+
+      const conductorChanged = nextConductorId !== rule.defaultConductorId;
+      const busChanged = nextBusId !== rule.busId;
+      const capChanged = nextOnlineCapOverride !== rule.onlineSeatCapOverride;
+      const outboundTimeChanged = nextDepartureTimeLocal !== rule.departureTimeLocal;
+      const returnTimeChanged = resolvedReturnTime !== (rule.returnDepartureTimeLocal || null);
+
+      const updatedRule = await prisma.busScheduleRule.update({
+        where: { id: ruleId },
+        data: {
+          name: nextName,
+          busId: nextBusId,
+          defaultConductorId: nextConductorId,
+          departureTimeLocal: nextDepartureTimeLocal,
+          recurrenceType: nextRecurrenceType,
+          daysOfWeek: nextDaysOfWeek,
+          horizonDays: nextHorizonDays,
+          onlineSeatCapOverride: nextOnlineCapOverride,
+          returnMode: normalizedReturnMode,
+          returnRouteId: resolvedReturnRouteId,
+          returnDepartureTimeLocal: resolvedReturnTime,
+          turnaroundMinutes: nextTurnaroundMinutes,
+        },
+      });
+
+      const applyToFutureTrips = req.body.applyToFutureTrips !== false;
+      let updatedTripsCount = 0;
+      const protectedBookedTrips: Array<{
+        id: string;
+        tripCode: string;
+        serviceDate: string;
+        paidCount: number;
+      }> = [];
+
+      if (applyToFutureTrips) {
+        const todayIsoStr = formatIsoDate(new Date());
+        const futureTrips = await prisma.busTrip.findMany({
+          where: {
+            scheduleRuleId: ruleId,
+            status: 'SCHEDULED',
+          },
+          include: {
+            tickets: {
+              where: { status: { in: ['PAID', 'BOARDED'] } },
+              select: { id: true },
+            },
+          },
+        });
+
+        let retDurationMinutes = outboundDurationMinutes;
+        if (resolvedReturnRouteId) {
+          const retRoute = await prisma.busRoute.findUnique({
+            where: { id: resolvedReturnRouteId },
+            include: { stops: true },
+          });
+          retDurationMinutes =
+            (retRoute?.stops || []).reduce(
+              (max: number, s: any) => Math.max(max, Number(s.offsetMinutes) || 0),
+              0
+            ) || outboundDurationMinutes;
+        }
+
+        for (const t of futureTrips) {
+          const tripIso = formatIsoDate(t.serviceDate);
+          if (tripIso < todayIsoStr) continue;
+
+          const paidCount = (t.tickets || []).length;
+          const tripPatch: Record<string, any> = {};
+
+          if (busChanged || capChanged) {
+            const desiredCap = nextOnlineCapOverride
+              ? Math.min(bus.totalCapacity, Math.max(1, nextOnlineCapOverride))
+              : Math.min(bus.totalCapacity, bus.defaultOnlineSeatCap || bus.totalCapacity);
+            tripPatch.busId = bus.id;
+            tripPatch.totalCapacity = bus.totalCapacity;
+            tripPatch.onlineSeatCap = Math.max(paidCount, desiredCap);
+          }
+
+          const isReturnLeg = t.legDirection === 'RETURN';
+          const relevantTimeChanged = isReturnLeg ? returnTimeChanged : outboundTimeChanged;
+          const newHhmm = isReturnLeg ? resolvedReturnTime : nextDepartureTimeLocal;
+          const legDuration = isReturnLeg ? retDurationMinutes : outboundDurationMinutes;
+
+          if (relevantTimeChanged && newHhmm) {
+            if (paidCount > 0) {
+              protectedBookedTrips.push({
+                id: t.id,
+                tripCode: t.tripCode,
+                serviceDate: tripIso,
+                paidCount,
+              });
+            } else {
+              const newDep = buildHarareDepartureDate(tripIso, newHhmm);
+              tripPatch.departureTime = newDep;
+              tripPatch.estimatedArrivalTime = new Date(newDep.getTime() + legDuration * 60_000);
+            }
+          }
+
+          let touched = false;
+          if (Object.keys(tripPatch).length > 0) {
+            await prisma.busTrip.update({
+              where: { id: t.id },
+              data: tripPatch,
+            });
+            touched = true;
+          }
+
+          if (conductorChanged) {
+            await prisma.busTripConductor.deleteMany({ where: { tripId: t.id } });
+            if (nextConductorId) {
+              await prisma.busTripConductor.create({
+                data: {
+                  tripId: t.id,
+                  staffId: nextConductorId,
+                  assignedByUserId: req.user!.id,
+                },
+              });
+            }
+            touched = true;
+          }
+
+          if (touched) updatedTripsCount++;
+        }
+      }
+
+      let materialized = { created: 0, skipped: 0 };
+      if (updatedRule.isActive) {
+        materialized = await materializeScheduleRuleTrips(prisma, ruleId);
+      }
+
+      res.json({
+        success: true,
+        message: `Schedule rule updated (${updatedTripsCount} upcoming trip(s) synced${
+          protectedBookedTrips.length > 0
+            ? `; ${protectedBookedTrips.length} booked departure time(s) protected`
+            : ''
+        }).`,
+        data: {
+          rule: updatedRule,
+          updatedTripsCount,
+          protectedBookedTrips,
+          materialized,
+        },
       });
     } catch (err) {
       next(err);
@@ -2340,6 +2771,57 @@ router.post(
       res.status(201).json({
         success: true,
         data: { exception, materialized },
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+router.delete(
+  '/ops/schedules/:ruleId/exceptions/:exceptionId',
+  authenticate,
+  authorize('BUS_OPERATOR', 'ADMIN'),
+  async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const companyId = await resolveOperatorCompanyId(req);
+      const { ruleId, exceptionId } = req.params;
+      const rule = await prisma.busScheduleRule.findUnique({ where: { id: ruleId } });
+      if (!rule || rule.companyId !== companyId) {
+        throw new ApiError(404, 'Schedule rule not found.');
+      }
+
+      const existing = await prisma.busScheduleException.findFirst({
+        where: { id: exceptionId, scheduleRuleId: ruleId },
+      });
+      if (!existing) {
+        throw new ApiError(404, 'Schedule exception not found.');
+      }
+
+      const exIso = formatIsoDate(existing.exceptionDate);
+      const wasSkip = existing.type === 'SKIP';
+
+      await prisma.busScheduleException.delete({ where: { id: existing.id } });
+
+      // If a future SKIP was removed, restore any cancelled trip for that date or re-materialize
+      if (wasSkip && exIso >= formatIsoDate(new Date()) && rule.isActive) {
+        const ruleTrips = await prisma.busTrip.findMany({
+          where: { scheduleRuleId: ruleId, status: 'CANCELLED' },
+        });
+        for (const t of ruleTrips) {
+          if (formatIsoDate(t.serviceDate) === exIso) {
+            await prisma.busTrip.update({
+              where: { id: t.id },
+              data: { status: 'SCHEDULED' },
+            });
+          }
+        }
+        await materializeScheduleRuleTrips(prisma, ruleId);
+      }
+
+      res.json({
+        success: true,
+        message: `Date exception for ${exIso} removed.`,
       });
     } catch (err) {
       next(err);
@@ -2605,14 +3087,73 @@ router.patch(
 
       const updateData: any = {};
       let targetBus: any = null;
+      const pairedId = (trip as any).pairedTripId;
+      const excludedIds = new Set<string>([tripId, ...(pairedId ? [pairedId] : [])]);
+      const tripStartMs = new Date(trip.departureTime).getTime();
+      const tripEndMs = trip.estimatedArrivalTime
+        ? new Date(trip.estimatedArrivalTime).getTime()
+        : tripStartMs + 180 * 60_000;
+
       if (req.body.busId && req.body.busId !== trip.busId) {
         targetBus = await prisma.bus.findUnique({ where: { id: req.body.busId } });
         if (!targetBus || targetBus.companyId !== companyId) {
           throw new ApiError(404, 'Replacement bus not found for your company.');
         }
+
+        // Prevent bus double-booking on overlapping trips the same day
+        const sameDayBusTrips = await prisma.busTrip.findMany({
+          where: { companyId, busId: targetBus.id, status: { in: ['SCHEDULED', 'BOARDING', 'DEPARTED'] } },
+          include: { route: { select: { name: true } } },
+        });
+        for (const other of sameDayBusTrips) {
+          if (excludedIds.has(other.id)) continue;
+          const oStart = new Date(other.departureTime).getTime();
+          const oEnd = other.estimatedArrivalTime ? new Date(other.estimatedArrivalTime).getTime() : oStart + 180 * 60_000;
+          if (tripStartMs < oEnd && oStart < tripEndMs) {
+            throw new ApiError(
+              400,
+              `Bus ${targetBus.fleetNumber} is already scheduled on ${other.route?.name || other.tripCode} (${formatIsoDate(other.serviceDate)}) at an overlapping time.`
+            );
+          }
+        }
+
         updateData.busId = targetBus.id;
         updateData.totalCapacity = targetBus.totalCapacity;
         updateData.onlineSeatCap = Math.min(targetBus.totalCapacity, trip.onlineSeatCap);
+      }
+
+      // Prevent conductor double-booking on overlapping trips the same day
+      if (Array.isArray(req.body.conductorStaffIds) && req.body.conductorStaffIds.length > 0) {
+        for (const staffId of req.body.conductorStaffIds) {
+          const staff = await prisma.busStaff.findUnique({
+            where: { id: staffId },
+            include: { user: { select: { firstName: true, lastName: true } } },
+          });
+          if (!staff || staff.companyId !== companyId || !staff.isActive) continue;
+
+          const existingAssignments = await prisma.busTripConductor.findMany({
+            where: { staffId },
+            include: { trip: { include: { route: { select: { name: true } } } } },
+          });
+          for (const asgn of existingAssignments) {
+            const other = asgn.trip;
+            if (!other || excludedIds.has(other.id)) continue;
+            if (!['SCHEDULED', 'BOARDING', 'DEPARTED'].includes(other.status)) continue;
+            const oStart = new Date(other.departureTime).getTime();
+            const oEnd = other.estimatedArrivalTime
+              ? new Date(other.estimatedArrivalTime).getTime()
+              : oStart + 180 * 60_000;
+            if (tripStartMs < oEnd && oStart < tripEndMs) {
+              const condName = staff.user
+                ? `${staff.user.firstName} ${staff.user.lastName}`.trim()
+                : 'Conductor';
+              throw new ApiError(
+                400,
+                `Cannot assign ${condName} — already assigned to ${other.route?.name || other.tripCode} on ${formatIsoDate(other.serviceDate)} at an overlapping time.`
+              );
+            }
+          }
+        }
       }
       if (req.body.onlineSeatCap !== undefined) {
         const maxCap = targetBus ? targetBus.totalCapacity : trip.totalCapacity;
@@ -2644,7 +3185,6 @@ router.patch(
       }
 
       let pairedTripUpdated = false;
-      const pairedId = (trip as any).pairedTripId;
       if (req.body.applyToPairedReturn && pairedId) {
         const pairedTrip = await prisma.busTrip.findUnique({ where: { id: pairedId } });
         if (pairedTrip && pairedTrip.companyId === companyId && pairedTrip.status !== 'CANCELLED') {

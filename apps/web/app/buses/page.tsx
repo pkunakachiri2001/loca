@@ -31,8 +31,10 @@ import {
   BusDemoState,
   BusTicketRecord,
   computeSegmentCapacity,
+  formatHarareTime,
   generateDemoTicketCode,
   generateScannableQrDataUrl,
+  isSegmentBookable,
   loadBusDemoState,
   saveBusDemoState,
   todayIso,
@@ -100,6 +102,8 @@ export default function BusBookingPage() {
   const [passengersCount, setPassengersCount] = useState(1);
 
   const [results, setResults] = useState<SearchResultTrip[]>([]);
+  const [departedCountForDate, setDepartedCountForDate] = useState<number>(0);
+  const [autoDateNotice, setAutoDateNotice] = useState<string | null>(null);
   const [availableCities, setAvailableCities] = useState<string[]>([
     'Harare',
     'Kadoma',
@@ -203,10 +207,11 @@ export default function BusBookingPage() {
     dest: string,
     date: string,
     qty: number
-  ): SearchResultTrip[] => {
+  ): { trips: SearchResultTrip[]; departedCount: number } => {
     const oLow = orig.trim().toLowerCase();
     const dLow = dest.trim().toLowerCase();
     const out: SearchResultTrip[] = [];
+    let departedCount = 0;
 
     for (const trip of st.trips) {
       if (trip.serviceDate !== date || !['SCHEDULED', 'BOARDING'].includes(trip.status)) continue;
@@ -225,6 +230,12 @@ export default function BusBookingPage() {
         (f) => f.originStopId === oStop.id && f.destinationStopId === dStop.id && f.isActive
       );
       if (!fare) continue;
+
+      // Stop-aware departure cutoff: never show departed buses as bookable
+      if (!isSegmentBookable(trip.departureTime, oStop.offsetMinutes)) {
+        departedCount++;
+        continue;
+      }
 
       const tripTickets = st.tickets.filter((tk) => tk.tripId === trip.id);
       const cap = computeSegmentCapacity(trip.onlineSeatCap, tripTickets, oStop.stopOrder, dStop.stopOrder);
@@ -264,16 +275,18 @@ export default function BusBookingPage() {
       });
     }
 
-    return out;
+    return { trips: out, departedCount };
   };
 
   const runSearch = async (
     orig = originCity,
     dest = destinationCity,
     date = travelDate,
-    qty = passengersCount
+    qty = passengersCount,
+    allowAutoAdvanceTomorrow = false
   ) => {
     setSearching(true);
+    setAutoDateNotice(null);
     try {
       const [stopsRes, tripsRes] = await Promise.all([
         apiClient.get('/bus/stops'),
@@ -298,7 +311,37 @@ export default function BusBookingPage() {
         segment: item.segment,
         capacity: item.capacity,
       }));
+      const depCount = Number(tripsRes.data?.meta?.departedCount || 0);
+
+      if (allowAutoAdvanceTomorrow && mapped.length === 0 && depCount > 0 && date === todayIso(0)) {
+        const tomorrow = todayIso(1);
+        setTravelDate(tomorrow);
+        const tomorrowRes = await apiClient.get('/bus/trips/search', {
+          params: { originCity: orig, destinationCity: dest, date: tomorrow, passengers: qty },
+        });
+        const tomorrowMapped: SearchResultTrip[] = (tomorrowRes.data?.data || []).map((item: any) => ({
+          tripId: item.tripId,
+          tripCode: item.tripCode,
+          serviceDate: item.serviceDate,
+          status: item.status,
+          companyName: item.company?.name || 'Partner Bus Operator',
+          busName: item.bus?.name || 'Coach',
+          fleetNumber: item.bus?.fleetNumber || '',
+          amenities: item.bus?.amenities || [],
+          routeName: item.route?.name || '',
+          stops: item.route?.stops || [],
+          segment: item.segment,
+          capacity: item.capacity,
+        }));
+        setResults(tomorrowMapped);
+        setDepartedCountForDate(0);
+        setAutoDateNotice('All buses for today have already departed — showing tomorrow’s available departures.');
+        setUsingPreviewMode(false);
+        return;
+      }
+
       setResults(mapped);
+      setDepartedCountForDate(depCount);
       setUsingPreviewMode(false);
     } catch {
       const local = loadBusDemoState();
@@ -306,7 +349,21 @@ export default function BusBookingPage() {
       const citySet = new Set<string>();
       local.routes.forEach((r) => r.stops.forEach((s) => citySet.add(s.cityName)));
       setAvailableCities(Array.from(citySet));
-      setResults(computeLocalSearch(local, orig, dest, date, qty));
+      const localRes = computeLocalSearch(local, orig, dest, date, qty);
+
+      if (allowAutoAdvanceTomorrow && localRes.trips.length === 0 && localRes.departedCount > 0 && date === todayIso(0)) {
+        const tomorrow = todayIso(1);
+        setTravelDate(tomorrow);
+        const tomorrowLocal = computeLocalSearch(local, orig, dest, tomorrow, qty);
+        setResults(tomorrowLocal.trips);
+        setDepartedCountForDate(0);
+        setAutoDateNotice('All buses for today have already departed — showing tomorrow’s available departures.');
+        setUsingPreviewMode(true);
+        return;
+      }
+
+      setResults(localRes.trips);
+      setDepartedCountForDate(localRes.departedCount);
       setUsingPreviewMode(true);
     } finally {
       setSearching(false);
@@ -314,7 +371,7 @@ export default function BusBookingPage() {
   };
 
   useEffect(() => {
-    runSearch();
+    runSearch(originCity, destinationCity, travelDate, passengersCount, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -391,6 +448,10 @@ export default function BusBookingPage() {
         const current = loadBusDemoState();
         const trip = current.trips.find((t) => t.id === selectedTrip.tripId);
         if (!trip) throw new Error('Trip no longer exists.');
+        const originStopObj = selectedTrip.stops.find((s) => s.id === selectedTrip.segment.originStopId);
+        if (!isSegmentBookable(trip.departureTime, originStopObj?.offsetMinutes || 0)) {
+          throw new Error(`This bus has already departed or closed boarding at ${selectedTrip.segment.originCity}. Please choose an upcoming departure.`);
+        }
         const tripTickets = current.tickets.filter((tk) => tk.tripId === trip.id);
         const cap = computeSegmentCapacity(
           trip.onlineSeatCap,
@@ -520,7 +581,7 @@ export default function BusBookingPage() {
         setDemoState(next);
         setIssuedTickets(tickets.filter((t) => t.orderId === pendingOrder.orderId));
         setPendingOrder(null);
-        setResults(computeLocalSearch(next, originCity, destinationCity, travelDate, passengersCount));
+        setResults(computeLocalSearch(next, originCity, destinationCity, travelDate, passengersCount).trips);
       }
     } catch (err: any) {
       setCheckoutError(err?.response?.data?.message || 'Failed to confirm payment.');
@@ -543,7 +604,7 @@ export default function BusBookingPage() {
         const next = { ...current, tickets };
         saveBusDemoState(next);
         setDemoState(next);
-        setResults(computeLocalSearch(next, originCity, destinationCity, travelDate, passengersCount));
+        setResults(computeLocalSearch(next, originCity, destinationCity, travelDate, passengersCount).trips);
       }
       setPendingOrder(null);
       setCheckoutError('Payment cancelled. You can try again anytime.');
@@ -641,6 +702,7 @@ export default function BusBookingPage() {
               </label>
               <input
                 type="date"
+                min={todayIso(0)}
                 value={travelDate}
                 onChange={(e) => setTravelDate(e.target.value)}
                 className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-slate-50 text-sm font-bold focus:outline-none focus:ring-2 focus:ring-[#008767]"
@@ -699,6 +761,15 @@ export default function BusBookingPage() {
 
       {/* Results List */}
       <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-10 space-y-5">
+        {autoDateNotice && (
+          <div className="px-4 py-3 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-semibold flex items-center justify-between gap-2">
+            <span>{autoDateNotice}</span>
+            <button type="button" onClick={() => setAutoDateNotice(null)} className="text-amber-700 hover:text-amber-950">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
         <div className="flex items-center justify-between">
           <h2 className="font-display font-extrabold text-lg text-[#0B192C]">
             {originCity} → {destinationCity} on {travelDate} ({results.length} departure{results.length === 1 ? '' : 's'})
@@ -710,12 +781,31 @@ export default function BusBookingPage() {
             <Loader2 className="w-8 h-8 animate-spin text-[#008767]" />
           </div>
         ) : results.length === 0 ? (
-          <div className="bg-white rounded-3xl border border-slate-200 p-10 text-center space-y-2">
+          <div className="bg-white rounded-3xl border border-slate-200 p-10 text-center space-y-3">
             <Bus className="w-10 h-10 text-slate-300 mx-auto" />
-            <h3 className="font-display font-bold text-base text-[#0B192C]">No matching departures found</h3>
+            <h3 className="font-display font-bold text-base text-[#0B192C]">
+              {departedCountForDate > 0
+                ? `All departures for ${travelDate} have already left`
+                : 'No matching departures found'}
+            </h3>
             <p className="text-xs text-slate-500 max-w-md mx-auto">
-              Try one of the active corridor pairs above (e.g. Harare → Bulawayo, Harare → Kadoma, Kadoma → Bulawayo, or Harare → Mutare) or select today&apos;s date.
+              {departedCountForDate > 0
+                ? 'Online ticket sales close 15 minutes before boarding. Pick tomorrow or another upcoming date to book.'
+                : 'Try one of the active corridor pairs above (e.g. Harare → Bulawayo, Harare → Kadoma, Kadoma → Bulawayo, or Harare → Mutare) or select another date.'}
             </p>
+            {departedCountForDate > 0 && travelDate <= todayIso(0) && (
+              <button
+                type="button"
+                onClick={() => {
+                  const tomorrow = todayIso(1);
+                  setTravelDate(tomorrow);
+                  runSearch(originCity, destinationCity, tomorrow, passengersCount, false);
+                }}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#008767] hover:bg-[#007358] text-white text-xs font-extrabold shadow-sm transition"
+              >
+                <Calendar className="w-4 h-4" /> View Tomorrow&apos;s Buses ({todayIso(1)})
+              </button>
+            )}
           </div>
         ) : (
           <div className="space-y-4">
@@ -742,10 +832,7 @@ export default function BusBookingPage() {
                       <div className="flex flex-wrap items-center gap-4">
                         <div>
                           <p className="text-xl font-display font-extrabold text-[#0B192C]">
-                            {new Date(trip.segment.boardingTime).toLocaleTimeString([], {
-                              hour: '2-digit',
-                              minute: '2-digit',
-                            })}
+                            {formatHarareTime(trip.segment.boardingTime)}
                           </p>
                           <p className="text-xs font-bold text-slate-700">{trip.segment.originCity}</p>
                           <p className="text-[11px] text-slate-400">{trip.segment.originBoardingPoint}</p>
@@ -759,10 +846,7 @@ export default function BusBookingPage() {
 
                         <div>
                           <p className="text-xl font-display font-extrabold text-[#0B192C]">
-                            {new Date(trip.segment.estimatedArrivalTime).toLocaleTimeString([], {
-                              hour: '2-digit',
-                              minute: '2-digit',
-                            })}
+                            {formatHarareTime(trip.segment.estimatedArrivalTime)}
                           </p>
                           <p className="text-xs font-bold text-slate-700">{trip.segment.destinationCity}</p>
                           <p className="text-[11px] text-slate-400">{trip.segment.destinationBoardingPoint}</p>
