@@ -3,14 +3,14 @@
 
 import { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
-import { useAuthStore } from '@/store/auth';
+import { CustomerPersona, useAuthStore } from '@/store/auth';
 import { apiClient } from '@/lib/api';
 import { motion } from 'framer-motion';
 import { Camera, User, Mail, Phone, Lock, CheckCircle, Loader2 } from 'lucide-react';
 
 export default function ProfilePage() {
   const router = useRouter();
-  const { user, isAuthenticated, setUser } = useAuthStore();
+  const { user, isAuthenticated, setUser, setCustomerPersona } = useAuthStore();
 
   useEffect(() => {
     if (!isAuthenticated) router.push('/auth/login?redirect=/dashboard/profile');
@@ -106,6 +106,49 @@ export default function ProfilePage() {
           </div>
         </div>
       </motion.div>
+
+      {/* Service Preferences (Customer Persona Masking — DEC-18) */}
+      {user?.role === 'CUSTOMER' && (
+        <motion.div
+          initial={{ opacity: 0, y: 16 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ delay: 0.08 }}
+          className="card p-6 mb-6"
+        >
+          <h3 className="font-display text-lg font-semibold mb-1" style={{ color: '#F5F0E8' }}>
+            Visible Famba Services
+          </h3>
+          <p className="text-xs mb-4" style={{ color: '#6B6B72' }}>
+            Choose which services appear in your navigation menu. You can switch anytime.
+          </p>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            {(
+              [
+                { id: 'PASSENGER', title: 'Bus & Travel Only', desc: 'Bus tickets & bookings' },
+                { id: 'IMPORTER', title: 'Car Import & Valuation', desc: 'Import cover & valuations' },
+                { id: 'ALL', title: 'All Famba Services', desc: 'Both travel & vehicle tools' },
+              ] as Array<{ id: CustomerPersona; title: string; desc: string }>
+            ).map((opt) => {
+              const active = (user.customerPersona || 'PASSENGER') === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setCustomerPersona(opt.id)}
+                  className={`text-left p-3.5 rounded-xl border transition ${
+                    active
+                      ? 'bg-[#008767]/15 border-[#008767] text-white'
+                      : 'border-slate-700/60 hover:border-slate-500 text-slate-300'
+                  }`}
+                >
+                  <p className="text-xs font-bold">{opt.title}</p>
+                  <p className="text-[11px] opacity-75 mt-0.5">{opt.desc}</p>
+                </button>
+              );
+            })}
+          </div>
+        </motion.div>
+      )}
 
       {/* Personal Info Form */}
       <motion.div

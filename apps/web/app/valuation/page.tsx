@@ -97,6 +97,18 @@ export default function ValuationPage() {
     if (!isHydrated) return;
     if (user?.role === 'INSURANCE_AGENT') {
       router.replace('/insurance/dashboard');
+      return;
+    }
+    if (user?.role === 'BUS_OPERATOR') {
+      router.replace('/bus-ops');
+      return;
+    }
+    if (user?.role === 'BUS_CONDUCTOR') {
+      router.replace('/bus/scanner');
+      return;
+    }
+    if (user?.role === 'CUSTOMER' && (user.customerPersona || 'PASSENGER') === 'PASSENGER') {
+      router.replace('/buses');
     }
   }, [isHydrated, user, router]);
 

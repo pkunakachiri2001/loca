@@ -164,6 +164,18 @@ export default function SimpleImportCoverPage() {
     }
     if (user?.role === 'COMPANY_OWNER') {
       router.replace('/company/transit');
+      return;
+    }
+    if (user?.role === 'BUS_OPERATOR') {
+      router.replace('/bus-ops');
+      return;
+    }
+    if (user?.role === 'BUS_CONDUCTOR') {
+      router.replace('/bus/scanner');
+      return;
+    }
+    if (user?.role === 'CUSTOMER' && (user.customerPersona || 'PASSENGER') === 'PASSENGER') {
+      router.replace('/buses');
     }
   }, [isHydrated, user, router]);
 

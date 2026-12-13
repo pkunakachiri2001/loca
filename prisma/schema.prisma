@@ -23,6 +23,8 @@ enum UserRole {
   COMPANY_OWNER
   ADMIN
   INSURANCE_AGENT
+  BUS_OPERATOR
+  BUS_CONDUCTOR
 }
 
 enum UserStatus {
@@ -87,6 +89,7 @@ enum NotificationType {
 enum ServiceCategory {
   CAR_RENTAL
   BUS_RENTAL
+  BUS_TICKETING
   DRIVER
   MECHANIC
   CAR_WASH
@@ -192,6 +195,10 @@ model User {
   loyaltyTransactions LoyaltyTransaction[]
   payments          Payment[]
   valuations        VehicleValuation[]
+  busStaffMemberships BusStaff[]
+  busTicketOrders   BusTicketOrder[]
+  busTickets        BusTicket[]
+  ticketScanLogs    TicketScanLog[]
 
   @@map("users")
 }
@@ -239,6 +246,15 @@ model Company {
   bookings        Booking[]
   reviews         Review[]
   transitVehicles TransitVehicle[]
+  busStaff        BusStaff[]
+  buses           Bus[]
+  busRoutes       BusRoute[]
+  busScheduleRules BusScheduleRule[]
+  busTrips        BusTrip[]
+  busTicketOrders BusTicketOrder[]
+  busTickets      BusTicket[]
+  ticketScanLogs  TicketScanLog[]
+  busPaymentConfig BusPaymentConfig?
 
   @@map("companies")
 }
@@ -889,5 +905,434 @@ model TransitEvent {
   createdAt        DateTime       @default(now())
 
   @@map("transit_events")
+}
+
+// ──────────────────────────────────────────────────────────────
+// BUS TICKETING & ON-BOARD QR SCANNING MODULE
+// ──────────────────────────────────────────────────────────────
+
+enum BusStaffRole {
+  OPERATOR_MANAGER
+  CONDUCTOR
+}
+
+enum BusRecurrenceType {
+  DAILY
+  WEEKLY
+  SPECIFIC_DAYS
+}
+
+enum BusScheduleExceptionType {
+  SKIP
+  OVERRIDE_BUS
+  OVERRIDE_TIME
+  OVERRIDE_CAP
+  OVERRIDE_CONDUCTOR
+}
+
+enum BusTripStatus {
+  SCHEDULED
+  BOARDING
+  DEPARTED
+  COMPLETED
+  CANCELLED
+}
+
+enum BusPaymentMethod {
+  ECOCASH
+  INNBUCKS
+}
+
+enum BusOrderStatus {
+  HELD
+  PAID
+  EXPIRED
+  FAILED
+  CANCELLED
+  REFUNDED
+  PAID_OVERBOOKED_REFUND_REQUIRED
+}
+
+enum BusTicketStatus {
+  HELD
+  PAID
+  BOARDED
+  ALIGHTED
+  CANCELLED
+  EXPIRED
+  REFUNDED
+}
+
+enum TicketScanResult {
+  VALID_BOARDED
+  ALREADY_BOARDED
+  WRONG_TRIP
+  UNPAID_OR_EXPIRED
+  CANCELLED
+  INVALID_SIGNATURE
+  NOT_FOUND
+}
+
+model BusStaff {
+  id           String       @id @default(cuid())
+  companyId    String
+  company      Company      @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  userId       String
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  staffRole    BusStaffRole @default(CONDUCTOR)
+  employeeCode String?
+  isActive     Boolean      @default(true)
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+
+  // Relations
+  defaultScheduleRules   BusScheduleRule[]      @relation("RuleDefaultConductor")
+  exceptionOverrides     BusScheduleException[] @relation("ExceptionOverrideConductor")
+  tripAssignments        BusTripConductor[]
+  boardedTickets         BusTicket[]            @relation("TicketBoardedByStaff")
+
+  @@unique([companyId, userId])
+  @@index([userId, isActive])
+  @@map("bus_staff")
+}
+
+model Bus {
+  id                   String   @id @default(cuid())
+  companyId            String
+  company              Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  fleetNumber          String
+  registrationNumber   String
+  name                 String
+  totalCapacity        Int
+  defaultOnlineSeatCap Int
+  amenities            String[]
+  isActive             Boolean  @default(true)
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  // Relations
+  scheduleRules      BusScheduleRule[]
+  scheduleExceptions BusScheduleException[] @relation("ExceptionOverrideBus")
+  trips              BusTrip[]
+
+  @@unique([companyId, registrationNumber])
+  @@index([companyId, isActive])
+  @@map("buses")
+}
+
+model BusRoute {
+  id             String   @id @default(cuid())
+  companyId      String
+  company        Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  code           String
+  name           String
+  reverseRouteId String?
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  // Relations
+  stops         BusRouteStop[]
+  fares         BusRouteFare[]
+  scheduleRules BusScheduleRule[]
+  trips         BusTrip[]
+
+  @@unique([companyId, code])
+  @@index([companyId, isActive])
+  @@map("bus_routes")
+}
+
+model BusRouteStop {
+  id            String   @id @default(cuid())
+  routeId       String
+  route         BusRoute @relation(fields: [routeId], references: [id], onDelete: Cascade)
+  stopOrder     Int
+  cityName      String
+  boardingPoint String
+  offsetMinutes Int      @default(0)
+  canBoard      Boolean  @default(true)
+  canAlight     Boolean  @default(true)
+  latitude      Float?
+  longitude     Float?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  // Relations
+  originFares        BusRouteFare[] @relation("FareOriginStop")
+  destinationFares   BusRouteFare[] @relation("FareDestinationStop")
+  originTickets      BusTicket[]    @relation("TicketOriginStop")
+  destinationTickets BusTicket[]    @relation("TicketDestinationStop")
+
+  @@unique([routeId, stopOrder])
+  @@index([cityName])
+  @@map("bus_route_stops")
+}
+
+model BusRouteFare {
+  id                String       @id @default(cuid())
+  routeId           String
+  route             BusRoute     @relation(fields: [routeId], references: [id], onDelete: Cascade)
+  originStopId      String
+  originStop        BusRouteStop @relation("FareOriginStop", fields: [originStopId], references: [id], onDelete: Cascade)
+  destinationStopId String
+  destinationStop   BusRouteStop @relation("FareDestinationStop", fields: [destinationStopId], references: [id], onDelete: Cascade)
+  fareAmount        Decimal      @db.Decimal(10, 2)
+  currency          String       @default("USD")
+  isActive          Boolean      @default(true)
+  createdAt         DateTime     @default(now())
+  updatedAt         DateTime     @updatedAt
+
+  @@unique([routeId, originStopId, destinationStopId])
+  @@map("bus_route_fares")
+}
+
+model BusScheduleRule {
+  id                    String            @id @default(cuid())
+  companyId             String
+  company               Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  routeId               String
+  route                 BusRoute          @relation(fields: [routeId], references: [id], onDelete: Cascade)
+  busId                 String
+  bus                   Bus               @relation(fields: [busId], references: [id])
+  defaultConductorId    String?
+  defaultConductor      BusStaff?         @relation("RuleDefaultConductor", fields: [defaultConductorId], references: [id], onDelete: SetNull)
+  name                  String
+  timezone              String            @default("Africa/Harare")
+  departureTimeLocal    String            // "HH:mm" wall-clock time in operator timezone
+  recurrenceType        BusRecurrenceType @default(DAILY)
+  daysOfWeek            Int[]             // ISO weekdays: 1=Mon .. 7=Sun
+  specificDates         DateTime[]        @db.Date
+  effectiveFrom         DateTime          @db.Date
+  effectiveUntil        DateTime?         @db.Date
+  horizonDays              Int               @default(14)
+  onlineSeatCapOverride    Int?
+  returnMode               String            @default("ONE_WAY") // ONE_WAY | SAME_DAY_RETURN | NEXT_DAY_RETURN
+  returnRouteId            String?
+  returnDepartureTimeLocal String?           // "HH:mm" wall-clock time for paired return leg
+  turnaroundMinutes        Int               @default(60)
+  isActive                 Boolean           @default(true)
+  createdAt             DateTime          @default(now())
+  updatedAt             DateTime          @updatedAt
+
+  // Relations
+  exceptions BusScheduleException[]
+  trips      BusTrip[]
+
+  @@index([companyId, isActive])
+  @@map("bus_schedule_rules")
+}
+
+model BusScheduleException {
+  id                         String                   @id @default(cuid())
+  scheduleRuleId             String
+  scheduleRule               BusScheduleRule          @relation(fields: [scheduleRuleId], references: [id], onDelete: Cascade)
+  exceptionDate              DateTime                 @db.Date
+  type                       BusScheduleExceptionType
+  overrideBusId              String?
+  overrideBus                Bus?                     @relation("ExceptionOverrideBus", fields: [overrideBusId], references: [id], onDelete: SetNull)
+  overrideDepartureTimeLocal String?
+  overrideOnlineSeatCap      Int?
+  overrideConductorId        String?
+  overrideConductor          BusStaff?                @relation("ExceptionOverrideConductor", fields: [overrideConductorId], references: [id], onDelete: SetNull)
+  reason                     String?
+  createdAt                  DateTime                 @default(now())
+  updatedAt                  DateTime                 @updatedAt
+
+  @@unique([scheduleRuleId, exceptionDate])
+  @@map("bus_schedule_exceptions")
+}
+
+model BusTrip {
+  id                   String           @id @default(cuid())
+  companyId            String
+  company              Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  routeId              String
+  route                BusRoute         @relation(fields: [routeId], references: [id])
+  busId                String
+  bus                  Bus              @relation(fields: [busId], references: [id])
+  scheduleRuleId       String?
+  scheduleRule         BusScheduleRule? @relation(fields: [scheduleRuleId], references: [id], onDelete: SetNull)
+  serviceDate          DateTime         @db.Date
+  legDirection         String           @default("OUTBOUND") // OUTBOUND | RETURN
+  pairedTripId         String?
+  tripCode             String           @unique
+  departureTime        DateTime
+  estimatedArrivalTime DateTime?
+  totalCapacity        Int
+  onlineSeatCap        Int
+  status               BusTripStatus    @default(SCHEDULED)
+  manifestVersion      Int              @default(1)
+  createdAt            DateTime         @default(now())
+  updatedAt            DateTime         @updatedAt
+
+  // Relations
+  conductors BusTripConductor[]
+  orders     BusTicketOrder[]
+  tickets    BusTicket[]
+  scanLogs   TicketScanLog[]
+
+  @@unique([scheduleRuleId, serviceDate, legDirection])
+  @@index([companyId, serviceDate, status])
+  @@index([routeId, serviceDate, status])
+  @@map("bus_trips")
+}
+
+model BusTripConductor {
+  id               String   @id @default(cuid())
+  tripId           String
+  trip             BusTrip  @relation(fields: [tripId], references: [id], onDelete: Cascade)
+  staffId          String
+  staff            BusStaff @relation(fields: [staffId], references: [id], onDelete: Cascade)
+  assignedByUserId String?
+  assignedAt       DateTime @default(now())
+
+  @@unique([tripId, staffId])
+  @@index([staffId])
+  @@map("bus_trip_conductors")
+}
+
+enum BusPaymentMode {
+  SANDBOX
+  LIVE
+}
+
+enum BusFeePayer {
+  PASSENGER
+  OPERATOR
+}
+
+model BusPaymentConfig {
+  id                            String         @id @default(cuid())
+  companyId                     String         @unique
+  company                       Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  mode                          BusPaymentMode @default(SANDBOX)
+  paynowIntegrationId           String?
+  paynowIntegrationKeyEncrypted String?        @db.Text
+  paynowKeyLast4                String?
+  currency                      String         @default("USD")
+  platformFeeFlatUsd            Decimal        @default(0) @db.Decimal(10, 2)
+  platformFeePct                Decimal        @default(0) @db.Decimal(5, 2)
+  feePayer                      BusFeePayer    @default(PASSENGER)
+  seatHoldMinutes               Int            @default(10)
+  rescheduleCutoffMinutes       Int            @default(120)
+  createdAt                     DateTime       @default(now())
+  updatedAt                     DateTime       @updatedAt
+
+  @@map("bus_payment_configs")
+}
+
+model BusTicketOrder {
+  id                  String           @id @default(cuid())
+  orderRef            String           @unique
+  idempotencyKey      String?          @unique
+  companyId           String
+  company             Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  tripId              String
+  trip                BusTrip          @relation(fields: [tripId], references: [id])
+  buyerUserId         String
+  buyer               User             @relation(fields: [buyerUserId], references: [id])
+  ticketCount         Int
+  subtotalAmount      Decimal          @default(0) @db.Decimal(10, 2)
+  platformFeeAmount   Decimal          @default(0) @db.Decimal(10, 2)
+  totalAmount         Decimal          @db.Decimal(10, 2)
+  currency            String           @default("USD")
+  paymentMethod       BusPaymentMethod
+  payerPhone          String
+  isDummyPayment      Boolean          @default(true)
+  paynowReference     String?          @unique
+  paynowPollUrl       String?
+  paynowTransactionId String?
+  innbucksAuthCode    String?
+  innbucksDeepLink    String?
+  innbucksExpiresAt   DateTime?
+  status              BusOrderStatus   @default(HELD)
+  holdExpiresAt       DateTime
+  paidAt              DateTime?
+  createdAt           DateTime         @default(now())
+  updatedAt           DateTime         @updatedAt
+
+  // Relations
+  tickets BusTicket[]
+
+  @@index([buyerUserId, createdAt])
+  @@index([tripId, status, holdExpiresAt])
+  @@map("bus_ticket_orders")
+}
+
+model BusTicket {
+  id                      String          @id @default(cuid())
+  orderId                 String
+  order                   BusTicketOrder  @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  tripId                  String
+  trip                    BusTrip         @relation(fields: [tripId], references: [id])
+  companyId               String
+  company                 Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  buyerUserId             String
+  buyer                   User            @relation(fields: [buyerUserId], references: [id])
+  ticketCode              String          @unique
+  qrToken                 String          @unique
+  qrCodeDataUrl           String?         @db.Text
+  passengerName           String
+  passengerPhone          String
+  passengerIdLast4        String?
+  originStopId            String
+  originStop              BusRouteStop    @relation("TicketOriginStop", fields: [originStopId], references: [id])
+  destinationStopId       String
+  destinationStop         BusRouteStop    @relation("TicketDestinationStop", fields: [destinationStopId], references: [id])
+  originStopOrder         Int
+  destinationStopOrder    Int
+  originStopName          String
+  destinationStopName     String
+  fareAmount              Decimal         @db.Decimal(10, 2)
+  currency                String          @default("USD")
+  status                  BusTicketStatus @default(HELD)
+  boardedAt               DateTime?
+  boardedByStaffId        String?
+  boardedByStaff          BusStaff?       @relation("TicketBoardedByStaff", fields: [boardedByStaffId], references: [id], onDelete: SetNull)
+  boardedStopName         String?
+  alightedAt              DateTime?
+  rescheduledFromTicketId String?
+  rescheduleCount         Int             @default(0)
+  refundEligible          Boolean         @default(false)
+  refundReason            String?
+  refundStatus            String?         // PENDING | PAID
+  refundPayoutRef         String?
+  refundPaidAt            DateTime?
+  refundPaidByUserId      String?
+  createdAt               DateTime        @default(now())
+  updatedAt               DateTime        @updatedAt
+
+  // Relations
+  scanLogs TicketScanLog[]
+
+  @@index([tripId, status, originStopOrder, destinationStopOrder])
+  @@index([buyerUserId, createdAt])
+  @@index([tripId, ticketCode])
+  @@map("bus_tickets")
+}
+
+model TicketScanLog {
+  id              String           @id @default(cuid())
+  clientScanId    String?          @unique
+  companyId       String
+  company         Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  tripId          String
+  trip            BusTrip          @relation(fields: [tripId], references: [id], onDelete: Cascade)
+  ticketId        String?
+  ticket          BusTicket?       @relation(fields: [ticketId], references: [id], onDelete: SetNull)
+  scannedCode     String
+  scannedByUserId String
+  scannedByUser   User             @relation(fields: [scannedByUserId], references: [id])
+  result          TicketScanResult
+  scannedAt       DateTime         @default(now())
+  syncedAt        DateTime         @default(now())
+  wasOffline      Boolean          @default(false)
+  deviceId        String?
+  stopName        String?
+  notes           String?
+
+  @@index([tripId, scannedAt])
+  @@index([ticketId])
+  @@map("ticket_scan_logs")
 }
 
