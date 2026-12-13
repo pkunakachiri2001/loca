@@ -13,6 +13,7 @@ import { cn, getInitials } from '@/lib/utils';
 
 const publicNavLinks = [
   { label: 'Home', href: '/' },
+  { label: '🌐 Ecosystem', href: '/ecosystem' },
   { label: 'Bus Tickets', href: '/buses' },
   { label: 'Vehicle Valuation', href: '/valuation' },
   { label: 'Import Cover', href: '/import-cover' },
@@ -64,6 +65,8 @@ function getVisibleNavLinks(role?: string, customerPersona?: CustomerPersona) {
         ];
       }
       return [
+        { label: 'Home', href: '/' },
+        { label: '🌐 Ecosystem', href: '/ecosystem' },
         { label: 'Bus Tickets', href: '/buses' },
         { label: 'My Tickets', href: '/dashboard/tickets' },
         { label: 'Import Cover', href: '/import-cover' },
