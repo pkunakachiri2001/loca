@@ -7,7 +7,7 @@ services:
     plan: starter
     rootDir: apps/api
     buildCommand: npm install --include=dev && npm run build
-    startCommand: npm start
+    startCommand: npx prisma db push --schema=prisma/schema.prisma --skip-generate && npm start
     healthCheckPath: /api/health
     envVars:
       - key: PORT
