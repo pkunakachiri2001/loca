@@ -187,7 +187,7 @@ fun LoginScreen(
               value = serverUrl,
               onValueChange = { serverUrl = it },
               label = { Text("Famba Server Address") },
-              supportingText = { Text("Example: https://api.famba.co.zw or http://10.0.2.2:5000") },
+              supportingText = { Text("Default: https://api.famba.co.zw") },
               singleLine = true,
               modifier = Modifier.fillMaxWidth(),
             )

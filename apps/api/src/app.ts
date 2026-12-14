@@ -75,16 +75,16 @@ app.use(helmet({
 // ──────────────────────────────────────────────
 const limiter = rateLimit({
   windowMs: parseInt(process.env.RATE_LIMIT_WINDOW_MS || '900000', 10), // 15 minutes
-  max: parseInt(process.env.RATE_LIMIT_MAX || '100', 10),
+  max: parseInt(process.env.RATE_LIMIT_MAX || '600', 10),
   message: { success: false, message: 'Too many requests. Please try again later.' },
   standardHeaders: true,
   legacyHeaders: false,
 });
 
-// Stricter rate limit for auth endpoints
+// Stricter rate limit for auth endpoints (allows shared carrier-NAT/rank Wi-Fi IPs)
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 10,
+  max: 25,
   message: { success: false, message: 'Too many authentication attempts. Please try again later.' },
 });
 
