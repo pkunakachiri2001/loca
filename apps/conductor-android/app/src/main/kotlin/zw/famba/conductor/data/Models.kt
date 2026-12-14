@@ -32,6 +32,18 @@ data class AuthUser(
 data class LoginResponseData(
   val user: AuthUser,
   val accessToken: String,
+  val refreshToken: String? = null,
+)
+
+@Serializable
+data class RefreshTokenRequest(
+  val refreshToken: String,
+)
+
+@Serializable
+data class RefreshResponseData(
+  val accessToken: String,
+  val refreshToken: String? = null,
 )
 
 @Serializable

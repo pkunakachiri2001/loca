@@ -358,6 +358,19 @@ class SqliteConductorStore(context: Context) :
     }
   }
 
+  override fun getTripIdsWithPendingScans(): List<String> {
+    val ids = mutableListOf<String>()
+    readableDatabase.rawQuery(
+      "SELECT DISTINCT trip_id FROM pending_scans WHERE synced = 0",
+      null,
+    ).use { cursor ->
+      while (cursor.moveToNext()) {
+        ids.add(cursor.getString(0))
+      }
+    }
+    return ids
+  }
+
   override fun markPendingScansSynced(results: List<SyncScanResultItem>) {
     val db = writableDatabase
     db.beginTransaction()

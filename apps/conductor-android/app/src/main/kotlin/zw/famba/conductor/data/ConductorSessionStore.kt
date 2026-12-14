@@ -2,6 +2,7 @@ package zw.famba.conductor.data
 
 import android.content.Context
 import kotlinx.serialization.json.Json
+import zw.famba.conductor.BuildConfig
 import java.util.UUID
 
 class ConductorSessionStore(context: Context) {
@@ -9,7 +10,12 @@ class ConductorSessionStore(context: Context) {
   private val json = Json { ignoreUnknownKeys = true }
 
   fun getBaseUrl(): String {
-    return prefs.getString(KEY_BASE_URL, DEFAULT_BASE_URL)?.trimEnd('/') ?: DEFAULT_BASE_URL
+    val saved = prefs.getString(KEY_BASE_URL, null)?.trim()?.trimEnd('/')
+    // Auto-migrate legacy local emulator default to the permanent production API URL
+    if (saved.isNullOrBlank() || saved == LEGACY_EMULATOR_URL) {
+      return DEFAULT_BASE_URL
+    }
+    return saved
   }
 
   fun setBaseUrl(url: String) {
@@ -19,21 +25,40 @@ class ConductorSessionStore(context: Context) {
 
   fun getAccessToken(): String? = prefs.getString(KEY_ACCESS_TOKEN, null)
 
+  fun getRefreshToken(): String? = prefs.getString(KEY_REFRESH_TOKEN, null)
+
   fun getUser(): AuthUser? {
     val raw = prefs.getString(KEY_USER_JSON, null) ?: return null
     return runCatching { json.decodeFromString(AuthUser.serializer(), raw) }.getOrNull()
   }
 
-  fun saveSession(token: String, user: AuthUser) {
+  fun saveSession(token: String, refreshToken: String?, user: AuthUser) {
     prefs.edit()
       .putString(KEY_ACCESS_TOKEN, token)
+      .apply {
+        if (!refreshToken.isNullOrBlank()) {
+          putString(KEY_REFRESH_TOKEN, refreshToken)
+        }
+      }
       .putString(KEY_USER_JSON, json.encodeToString(AuthUser.serializer(), user))
+      .apply()
+  }
+
+  fun updateTokens(accessToken: String, refreshToken: String?) {
+    prefs.edit()
+      .putString(KEY_ACCESS_TOKEN, accessToken)
+      .apply {
+        if (!refreshToken.isNullOrBlank()) {
+          putString(KEY_REFRESH_TOKEN, refreshToken)
+        }
+      }
       .apply()
   }
 
   fun clearSession() {
     prefs.edit()
       .remove(KEY_ACCESS_TOKEN)
+      .remove(KEY_REFRESH_TOKEN)
       .remove(KEY_USER_JSON)
       .apply()
   }
@@ -50,11 +75,11 @@ class ConductorSessionStore(context: Context) {
     private const val PREFS_NAME = "famba_conductor_session"
     private const val KEY_BASE_URL = "api_base_url"
     private const val KEY_ACCESS_TOKEN = "access_token"
+    private const val KEY_REFRESH_TOKEN = "refresh_token"
     private const val KEY_USER_JSON = "auth_user"
     private const val KEY_DEVICE_ID = "device_id"
+    private const val LEGACY_EMULATOR_URL = "http://10.0.2.2:5000"
 
-    // 10.0.2.2 reaches host machine localhost:5000 from Android Emulator;
-    // conductors on physical phones set their operator/production URL in Settings.
-    const val DEFAULT_BASE_URL = "http://10.0.2.2:5000"
+    val DEFAULT_BASE_URL: String = BuildConfig.DEFAULT_API_BASE_URL.trimEnd('/')
   }
 }

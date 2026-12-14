@@ -1,27 +1,37 @@
 services:
-  # The FAMBA API (Node.js/Express)
+  # The FAMBA API (Node.js/Express + Socket.IO + Prisma)
+  # Portable across cloud providers; attach custom domain https://api.famba.co.zw
   - type: web
     name: famba-api
     env: node
-    plan: free
+    plan: starter
     rootDir: apps/api
     buildCommand: npm install --include=dev && npm run build
     startCommand: npm start
+    healthCheckPath: /api/health
     envVars:
       - key: PORT
-        value: 10000
+        value: "10000"
       - key: NODE_ENV
         value: production
-
+      - key: API_URL
+        value: https://api.famba.co.zw
+      - key: RATE_LIMIT_MAX
+        value: "600"
+      - key: JWT_ACCESS_EXPIRES_IN
+        value: 15m
+      - key: JWT_REFRESH_EXPIRES_IN
+        value: 7d
+      # Configure these secrets securely in the cloud dashboard (never commit secrets):
       - key: DATABASE_URL
-        value: "postgresql://neondb_owner:npg_erIZiMFDa08L@ep-dark-waterfall-a79yj0wz.ap-southeast-2.aws.neon.tech/neondb?sslmode=require&connect_timeout=30&pool_timeout=30&connection_limit=20"
+        sync: false
       - key: JWT_ACCESS_SECRET
-        value: famba-access-secret-key-development-2026
+        sync: false
       - key: JWT_REFRESH_SECRET
-        value: famba-refresh-secret-key-development-2026
-
-      # IMPORTANT: Add these secrets in the Render dashboard later:
-      # - STRIPE_SECRET_KEY
-      # - CODECHAT_API_KEY
-      # - CODECHAT_URL
-      # - CODECHAT_WEBHOOK_SECRET
+        sync: false
+      - key: BUS_TICKET_SIGNING_SECRET
+        sync: false
+      - key: PAYNOW_CREDENTIAL_ENCRYPTION_KEY
+        sync: false
+      - key: CORS_ORIGIN
+        value: https://famba.co.zw

@@ -23,6 +23,7 @@ interface ConductorLocalStore {
   fun hasPendingScanForTokenOrCode(tripId: String, qrToken: String?, ticketCode: String?): Boolean
   fun getUnsyncedScans(tripId: String): List<PendingScanRecord>
   fun getUnsyncedScanCount(tripId: String): Int
+  fun getTripIdsWithPendingScans(): List<String>
   fun markPendingScansSynced(results: List<SyncScanResultItem>)
   fun clearAll()
 }

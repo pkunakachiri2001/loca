@@ -1,9 +1,14 @@
 package zw.famba.conductor
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.platform.LocalContext
@@ -41,6 +46,24 @@ class MainActivity : ComponentActivity() {
         val vm: ConductorViewModel = viewModel(factory = factory)
         val state by vm.uiState.collectAsState()
         val context = LocalContext.current
+
+        // Automatically sync queued offline scans whenever 3G/4G/Wi-Fi connectivity returns
+        DisposableEffect(context, vm) {
+          val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+          val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+              if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+              ) {
+                vm.onNetworkRestored()
+              }
+            }
+          }
+          runCatching { cm?.registerDefaultNetworkCallback(callback) }
+          onDispose {
+            runCatching { cm?.unregisterNetworkCallback(callback) }
+          }
+        }
 
         when (state.screen) {
           AppScreen.LOGIN -> LoginScreen(

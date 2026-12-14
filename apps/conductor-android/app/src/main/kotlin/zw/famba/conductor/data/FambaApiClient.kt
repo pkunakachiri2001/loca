@@ -19,6 +19,7 @@ class ApiHttpException(
 
 interface FambaConductorApi {
   suspend fun login(baseUrl: String, email: String, password: String): LoginResponseData
+  suspend fun refreshSession(baseUrl: String, refreshToken: String): RefreshResponseData
   suspend fun fetchAssignedTrips(baseUrl: String, token: String): List<ConductorTripSummaryDto>
   suspend fun fetchTripManifest(baseUrl: String, token: String, tripId: String): TripManifestResponseDto
   suspend fun scanTicketOnline(
@@ -60,6 +61,15 @@ class OkHttpFambaApiClient : FambaConductorApi {
       .post(body.toRequestBody(jsonMediaType))
       .build()
     return execute(req, LoginResponseData.serializer())
+  }
+
+  override suspend fun refreshSession(baseUrl: String, refreshToken: String): RefreshResponseData {
+    val body = json.encodeToString(RefreshTokenRequest.serializer(), RefreshTokenRequest(refreshToken))
+    val req = Request.Builder()
+      .url("${baseUrl.trimEnd('/')}/api/auth/refresh")
+      .post(body.toRequestBody(jsonMediaType))
+      .build()
+    return execute(req, RefreshResponseData.serializer())
   }
 
   override suspend fun fetchAssignedTrips(baseUrl: String, token: String): List<ConductorTripSummaryDto> {

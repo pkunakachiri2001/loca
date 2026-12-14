@@ -204,6 +204,7 @@ router.post('/login', loginValidation, validate, async (req: Request, res: Respo
           loyaltyPoints: user.loyaltyPoints,
         },
         accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
       },
     });
   } catch (err) {
@@ -265,7 +266,13 @@ router.post('/refresh', async (req: Request, res: Response, next: NextFunction):
       maxAge: 7 * 24 * 60 * 60 * 1000,
     });
 
-    res.json({ success: true, data: { accessToken: tokens.accessToken } });
+    res.json({
+      success: true,
+      data: {
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
+      },
+    });
   } catch (err) {
     next(err);
   }

@@ -20,6 +20,7 @@ import zw.famba.conductor.data.ManifestTicketDto
 import zw.famba.conductor.data.ManifestTripDto
 import zw.famba.conductor.data.OfflineScanPayloadItem
 import zw.famba.conductor.data.PendingScanRecord
+import zw.famba.conductor.data.RefreshResponseData
 import zw.famba.conductor.data.ScanTicketRequest
 import zw.famba.conductor.data.ScanVerdictDto
 import zw.famba.conductor.data.SyncScanResultItem
@@ -101,6 +102,9 @@ class ScanEngineTest {
 
     override fun getUnsyncedScanCount(tripId: String): Int = getUnsyncedScans(tripId).size
 
+    override fun getTripIdsWithPendingScans(): List<String> =
+      pending.values.filter { !it.synced }.map { it.tripId }.distinct()
+
     override fun markPendingScansSynced(results: List<SyncScanResultItem>) {
       for (r in results) {
         val id = r.clientScanId ?: continue
@@ -123,6 +127,10 @@ class ScanEngineTest {
   ) : FambaConductorApi {
     override suspend fun login(baseUrl: String, email: String, password: String): LoginResponseData {
       error("Not used")
+    }
+
+    override suspend fun refreshSession(baseUrl: String, refreshToken: String): RefreshResponseData {
+      return RefreshResponseData(accessToken = "refreshed-jwt", refreshToken = "refreshed-rt")
     }
 
     override suspend fun fetchAssignedTrips(baseUrl: String, token: String): List<ConductorTripSummaryDto> = emptyList()

@@ -1,46 +1,39 @@
-# Stage 1: Builder
-# ──────────────────────────────────────────────
+# Portable production Dockerfile for @famba/api
+# Works identically on Render, Railway, Fly.io, DigitalOcean, AWS ECS, GCP Cloud Run, or any VPS.
 FROM node:20-alpine AS builder
 
-# Install OpenSSL 1.1 compatibility (required by Prisma engine)
-RUN apk add --no-cache openssl openssl-dev libc6-compat
-
 WORKDIR /app
 
-# Install dependencies
+# OpenSSL is required by Prisma Client on Alpine
+RUN apk add --no-cache openssl
+
 COPY package*.json ./
-RUN npm install
+COPY prisma ./prisma/
 
-# Copy source
-COPY . .
+RUN npm install --include=dev
 
-# Generate Prisma client
-RUN npx prisma generate
+COPY tsconfig.json ./
+COPY src ./src/
 
-# Build TypeScript
 RUN npm run build
 
-# Stage 2: Runner
-# ──────────────────────────────────────────────
-FROM node:20-alpine
-
-# Install OpenSSL 1.1 compatibility (required by Prisma engine at RUNTIME)
-RUN apk add --no-cache openssl openssl-dev libc6-compat
+FROM node:20-alpine AS runner
 
 WORKDIR /app
+ENV NODE_ENV=production
 
-# Copy package and install ONLY production dependencies
+RUN apk add --no-cache openssl
+
 COPY package*.json ./
-RUN npm install --omit=dev
+COPY prisma ./prisma/
 
-# Copy built code from builder stage
+RUN npm install --omit=dev && npx prisma generate --schema=prisma/schema.prisma
+
 COPY --from=builder /app/dist ./dist
 
-# Ensure we have the generated Prisma client for runtime
-COPY --from=builder /app/node_modules/.prisma ./node_modules/.prisma
-COPY --from=builder /app/node_modules/@prisma ./node_modules/@prisma
-COPY --from=builder /app/prisma ./prisma
+EXPOSE 10000
 
-EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD node -e "const p=process.env.PORT||10000; fetch('http://127.0.0.1:'+p+'/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 
-CMD ["npm", "start"]
+CMD ["node", "dist/index.js"]
