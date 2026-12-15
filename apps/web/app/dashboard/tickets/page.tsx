@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import {
+  AlertTriangle,
   ArrowRight,
   Bus,
   Calendar,
@@ -11,6 +12,7 @@ import {
   CheckCircle2,
   Clock,
   Copy,
+  History,
   Loader2,
   MapPin,
   Printer,
@@ -59,8 +61,157 @@ function formatHarareTime(isoTimestamp: string): string {
   return d.toLocaleTimeString('en-ZW', {
     hour: '2-digit',
     minute: '2-digit',
+    hour12: false,
     timeZone: 'Africa/Harare',
   });
+}
+
+type TicketLifecycleState =
+  | 'CONFIRMED'
+  | 'READY_TO_BOARD'
+  | 'DEPARTED_LATE'
+  | 'ON_BOARD'
+  | 'COMPLETED'
+  | 'MISSED_BUS'
+  | 'RESCHEDULED'
+  | 'REFUNDED';
+
+interface TicketClassification {
+  tab: 'ACTIVE' | 'HISTORY';
+  state: TicketLifecycleState;
+  badgeLabel: string;
+  badgeClass: string;
+  qrDimmed: boolean;
+  qrStampLabel?: string;
+  qrStampClass?: string;
+  strikethroughCode: boolean;
+  canReschedule: boolean;
+  canCopyQr: boolean;
+}
+
+const DEFAULT_TRIP_DURATION_MS = 6 * 60 * 60_000;
+const RESCHEDULE_CUTOFF_MS = 2 * 60 * 60_000;
+const LATE_DEPARTURE_GRACE_MS = 60 * 60_000;
+const POST_ARRIVAL_CLOSE_MS = 4 * 60 * 60_000;
+
+function classifyPassengerTicket(t: BusTicketRecord, nowMs: number): TicketClassification {
+  if (t.status === 'REFUNDED') {
+    return {
+      tab: 'HISTORY',
+      state: 'REFUNDED',
+      badgeLabel: 'REFUNDED',
+      badgeClass: 'bg-sky-500/20 text-sky-200 border border-sky-400/40',
+      qrDimmed: true,
+      qrStampLabel: 'Refunded',
+      qrStampClass: 'bg-sky-600 text-white',
+      strikethroughCode: true,
+      canReschedule: false,
+      canCopyQr: false,
+    };
+  }
+
+  if (t.status === 'CANCELLED') {
+    return {
+      tab: 'HISTORY',
+      state: 'RESCHEDULED',
+      badgeLabel: 'RESCHEDULED',
+      badgeClass: 'bg-slate-400/20 text-slate-200 border border-slate-400/40',
+      qrDimmed: true,
+      qrStampLabel: 'Replaced',
+      qrStampClass: 'bg-slate-700 text-white',
+      strikethroughCode: true,
+      canReschedule: false,
+      canCopyQr: false,
+    };
+  }
+
+  const depMs = new Date(t.departureTime).getTime();
+  const parsedArrMs = t.estimatedArrivalTime ? new Date(t.estimatedArrivalTime).getTime() : NaN;
+  const arrMs = Number.isFinite(parsedArrMs) && parsedArrMs > depMs ? parsedArrMs : depMs + DEFAULT_TRIP_DURATION_MS;
+  const tripEnded =
+    t.tripStatus === 'COMPLETED' ||
+    t.tripStatus === 'CANCELLED' ||
+    (Number.isFinite(arrMs) && nowMs > arrMs + POST_ARRIVAL_CLOSE_MS);
+
+  if (t.status === 'BOARDED' || t.status === 'ALIGHTED') {
+    if (tripEnded || t.status === 'ALIGHTED') {
+      return {
+        tab: 'HISTORY',
+        state: 'COMPLETED',
+        badgeLabel: 'COMPLETED',
+        badgeClass: 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/40',
+        qrDimmed: true,
+        qrStampLabel: 'Used',
+        qrStampClass: 'bg-[#008767] text-white',
+        strikethroughCode: false,
+        canReschedule: false,
+        canCopyQr: false,
+      };
+    }
+    return {
+      tab: 'ACTIVE',
+      state: 'ON_BOARD',
+      badgeLabel: 'ON BOARD • SCANNED',
+      badgeClass: 'bg-emerald-500/25 text-emerald-200 border border-emerald-400/50',
+      qrDimmed: false,
+      strikethroughCode: false,
+      canReschedule: false,
+      canCopyQr: false,
+    };
+  }
+
+  // Remaining valid paid tickets (status === 'PAID')
+  if (tripEnded) {
+    return {
+      tab: 'HISTORY',
+      state: 'MISSED_BUS',
+      badgeLabel: 'MISSED BUS',
+      badgeClass: 'bg-red-500/20 text-red-200 border border-red-400/40',
+      qrDimmed: true,
+      qrStampLabel: 'Expired',
+      qrStampClass: 'bg-red-600 text-white',
+      strikethroughCode: true,
+      canReschedule: false,
+      canCopyQr: false,
+    };
+  }
+
+  if (Number.isFinite(depMs) && nowMs > depMs + LATE_DEPARTURE_GRACE_MS) {
+    return {
+      tab: 'ACTIVE',
+      state: 'DEPARTED_LATE',
+      badgeLabel: 'DEPARTED / LATE',
+      badgeClass: 'bg-amber-400/20 text-amber-200 border border-amber-300/40',
+      qrDimmed: false,
+      strikethroughCode: false,
+      canReschedule: false,
+      canCopyQr: true,
+    };
+  }
+
+  if (Number.isFinite(depMs) && nowMs >= depMs - RESCHEDULE_CUTOFF_MS) {
+    return {
+      tab: 'ACTIVE',
+      state: 'READY_TO_BOARD',
+      badgeLabel: 'READY TO BOARD',
+      badgeClass: 'bg-emerald-500/25 text-emerald-200 border border-emerald-400/50',
+      qrDimmed: false,
+      strikethroughCode: false,
+      canReschedule: false,
+      canCopyQr: true,
+    };
+  }
+
+  return {
+    tab: 'ACTIVE',
+    state: 'CONFIRMED',
+    badgeLabel: 'CONFIRMED',
+    badgeClass: 'bg-teal-400/20 text-teal-200 border border-teal-300/40',
+    qrDimmed: false,
+    strikethroughCode: false,
+    canReschedule: true,
+    canCopyQr: true,
+  };
 }
 
 export default function MyBusTicketsPage() {
@@ -70,6 +221,7 @@ export default function MyBusTicketsPage() {
   const [loading, setLoading] = useState(true);
   const [usingPreviewMode, setUsingPreviewMode] = useState(false);
   const [activeTab, setActiveTab] = useState<'ACTIVE' | 'HISTORY'>('ACTIVE');
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [rescheduleTarget, setRescheduleTarget] = useState<BusTicketRecord | null>(null);
@@ -83,7 +235,9 @@ export default function MyBusTicketsPage() {
     setLoading(true);
     try {
       const res = await apiClient.get('/bus/my-tickets');
-      const rows: any[] = res.data?.data || [];
+      const rows: any[] = (res.data?.data || []).filter((t: any) =>
+        ['PAID', 'BOARDED', 'ALIGHTED', 'REFUNDED', 'CANCELLED'].includes(t.status)
+      );
       const mapped: BusTicketRecord[] = await Promise.all(
         rows.map(async (t) => ({
           id: t.id,
@@ -96,6 +250,8 @@ export default function MyBusTicketsPage() {
           busName: t.trip?.bus?.name || 'Coach',
           fleetNumber: t.trip?.bus?.fleetNumber || '',
           departureTime: t.trip?.departureTime || t.createdAt,
+          estimatedArrivalTime: t.trip?.estimatedArrivalTime || null,
+          tripStatus: t.trip?.status || undefined,
           serviceDate: String(t.trip?.serviceDate || '').slice(0, 10),
           buyerUserId: t.buyerUserId,
           ticketCode: t.ticketCode,
@@ -123,6 +279,9 @@ export default function MyBusTicketsPage() {
           rescheduleCount: Number(t.rescheduleCount || 0),
           refundEligible: Boolean(t.refundEligible),
           refundReason: t.refundReason || null,
+          refundStatus: t.refundStatus || null,
+          refundPayoutRef: t.refundPayoutRef || null,
+          refundPaidAt: t.refundPaidAt || null,
           createdAt: t.createdAt,
         }))
       );
@@ -136,13 +295,18 @@ export default function MyBusTicketsPage() {
           ['PAID', 'BOARDED', 'ALIGHTED', 'REFUNDED', 'CANCELLED'].includes(t.status)
       );
       const withQr = await Promise.all(
-        mine.map(async (t) => ({
-          ...t,
-          qrCodeDataUrl:
-            t.qrCodeDataUrl?.startsWith('data:image/png')
-              ? t.qrCodeDataUrl
-              : await generateScannableQrDataUrl(t.qrToken, t.ticketCode),
-        }))
+        mine.map(async (t) => {
+          const trip = local.trips.find((tr) => tr.id === t.tripId);
+          return {
+            ...t,
+            estimatedArrivalTime: t.estimatedArrivalTime || trip?.estimatedArrivalTime || null,
+            tripStatus: t.tripStatus || trip?.status,
+            qrCodeDataUrl:
+              t.qrCodeDataUrl?.startsWith('data:image/png')
+                ? t.qrCodeDataUrl
+                : await generateScannableQrDataUrl(t.qrToken, t.ticketCode),
+          };
+        })
       );
       setTickets(withQr);
       setUsingPreviewMode(true);
@@ -165,11 +329,12 @@ export default function MyBusTicketsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isHydrated, isAuthenticated, user, router]);
 
-  const canRescheduleTicket = (t: BusTicketRecord) => {
-    if (t.status !== 'PAID') return false;
-    const msLeft = new Date(t.departureTime).getTime() - Date.now();
-    return msLeft >= 120 * 60_000;
-  };
+  useEffect(() => {
+    const timer = setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const canRescheduleTicket = (t: BusTicketRecord) => classifyPassengerTicket(t, nowMs).canReschedule;
 
   const fetchRescheduleDepartures = async (ticket: BusTicketRecord, filterDate: string) => {
     setLoadingOptions(true);
@@ -290,6 +455,8 @@ export default function MyBusTicketsPage() {
           tripCode: targetTrip.tripCode,
           serviceDate: targetTrip.serviceDate,
           departureTime: targetTrip.departureTime,
+          estimatedArrivalTime: targetTrip.estimatedArrivalTime,
+          tripStatus: targetTrip.status,
           ticketCode: newCode,
           qrToken: newToken,
           qrCodeDataUrl: newQr,
@@ -333,14 +500,37 @@ export default function MyBusTicketsPage() {
     setTimeout(() => setCopiedId(null), 2000);
   };
 
+  const classifiedTickets = useMemo(
+    () =>
+      tickets.map((ticket) => ({
+        ticket,
+        meta: classifyPassengerTicket(ticket, nowMs),
+      })),
+    [tickets, nowMs]
+  );
+
   const activeTickets = useMemo(
-    () => tickets.filter((t) => t.status === 'PAID' || t.status === 'BOARDED' || t.status === 'ALIGHTED'),
-    [tickets]
+    () =>
+      classifiedTickets
+        .filter((item) => item.meta.tab === 'ACTIVE')
+        .sort(
+          (a, b) =>
+            new Date(a.ticket.departureTime).getTime() - new Date(b.ticket.departureTime).getTime()
+        ),
+    [classifiedTickets]
   );
+
   const historyTickets = useMemo(
-    () => tickets.filter((t) => t.status === 'CANCELLED' || t.status === 'REFUNDED'),
-    [tickets]
+    () =>
+      classifiedTickets
+        .filter((item) => item.meta.tab === 'HISTORY')
+        .sort(
+          (a, b) =>
+            new Date(b.ticket.departureTime).getTime() - new Date(a.ticket.departureTime).getTime()
+        ),
+    [classifiedTickets]
   );
+
   const visibleTickets = activeTab === 'ACTIVE' ? activeTickets : historyTickets;
 
   const findPreviousTicket = (t: BusTicketRecord) =>
@@ -391,215 +581,256 @@ export default function MyBusTicketsPage() {
           </div>
         )}
 
-        {/* Active vs. Rescheduled / History Tabs */}
+        {/* Upcoming & Active vs. Travel History Tabs */}
         {tickets.length > 0 && (
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={() => setActiveTab('ACTIVE')}
-              className={`px-4 py-2 rounded-xl text-xs font-bold border transition ${
+              className={`px-4 py-2 rounded-xl text-xs font-bold border transition inline-flex items-center gap-1.5 ${
                 activeTab === 'ACTIVE'
                   ? 'bg-[#0B192C] text-white border-[#0B192C]'
                   : 'bg-white text-slate-600 border-slate-200 hover:border-[#008767]'
               }`}
             >
-              Active Tickets ({activeTickets.length})
+              <Ticket className="w-3.5 h-3.5" />
+              Upcoming &amp; Active ({activeTickets.length})
             </button>
             <button
               type="button"
               onClick={() => setActiveTab('HISTORY')}
-              className={`px-4 py-2 rounded-xl text-xs font-bold border transition ${
+              className={`px-4 py-2 rounded-xl text-xs font-bold border transition inline-flex items-center gap-1.5 ${
                 activeTab === 'HISTORY'
                   ? 'bg-[#0B192C] text-white border-[#0B192C]'
                   : 'bg-white text-slate-600 border-slate-200 hover:border-[#008767]'
               }`}
             >
-              Rescheduled &amp; Refunded ({historyTickets.length})
+              <History className="w-3.5 h-3.5" />
+              Travel History ({historyTickets.length})
             </button>
           </div>
         )}
 
         {visibleTickets.length === 0 ? (
           <div className="bg-white rounded-3xl border border-slate-200 p-12 text-center space-y-3">
-            <QrCode className="w-12 h-12 text-slate-300 mx-auto" />
+            {activeTab === 'ACTIVE' ? (
+              <QrCode className="w-12 h-12 text-slate-300 mx-auto" />
+            ) : (
+              <History className="w-12 h-12 text-slate-300 mx-auto" />
+            )}
             <h2 className="font-display font-bold text-lg">
-              {activeTab === 'ACTIVE' ? 'No Active Bus Tickets' : 'No Rescheduled or Refunded Tickets'}
+              {activeTab === 'ACTIVE' ? 'No Upcoming or Active Tickets' : 'No Travel History Yet'}
             </h2>
             <p className="text-xs text-slate-500 max-w-md mx-auto">
               {activeTab === 'ACTIVE'
                 ? 'Book a seat on Harare–Bulawayo, Harare–Mutare, or any intermediate town using EcoCash USD or InnBucks USD.'
-                : 'Tickets you move to another travel date or refunded trips will appear here for reference.'}
+                : 'Completed journeys, missed departures, rescheduled tickets, and refunded bookings will stay archived here as your travel receipts.'}
             </p>
             {activeTab === 'ACTIVE' && (
-              <Link
-                href="/buses"
-                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#008767] text-white text-xs font-extrabold mt-2"
-              >
-                Browse Bus Departures
-              </Link>
+              <div className="flex flex-wrap items-center justify-center gap-2.5 pt-2">
+                <Link
+                  href="/buses"
+                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#008767] hover:bg-[#007358] text-white text-xs font-extrabold transition"
+                >
+                  Browse Bus Departures
+                </Link>
+                {historyTickets.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('HISTORY')}
+                    className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition"
+                  >
+                    <History className="w-3.5 h-3.5" /> View Travel History ({historyTickets.length})
+                  </button>
+                )}
+              </div>
             )}
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-            {visibleTickets.map((t) => {
+            {visibleTickets.map(({ ticket: t, meta }) => {
               const previousTicket = findPreviousTicket(t);
               const replacementTicket = findReplacementTicket(t);
-              const isReplaced = t.status === 'CANCELLED';
+              const isHistoryCard = meta.tab === 'HISTORY';
 
               return (
-              <div
-                key={t.id}
-                className={`bg-white rounded-3xl border shadow-sm overflow-hidden flex flex-col ${
-                  isReplaced ? 'border-slate-200 opacity-85' : 'border-slate-200'
-                }`}
-              >
-                {/* Ticket Top Banner */}
-                <div className="bg-[#0B192C] text-white px-5 py-4 flex items-center justify-between">
-                  <div>
-                    <p className="text-[10px] font-bold uppercase tracking-widest text-emerald-400">
-                      {t.companyName} • {t.tripCode}
-                    </p>
-                    <p className="font-display font-extrabold text-base mt-0.5">{t.routeName}</p>
-                  </div>
-                  <span
-                    className={`px-2.5 py-1 rounded-full text-[10px] font-extrabold uppercase ${
-                      t.status === 'BOARDED'
-                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/40'
-                        : t.status === 'REFUNDED'
-                        ? 'bg-sky-500/20 text-sky-200 border border-sky-400/40'
-                        : t.status === 'CANCELLED'
-                        ? 'bg-red-500/20 text-red-200 border border-red-400/40'
-                        : 'bg-amber-400/20 text-amber-200 border border-amber-300/40'
+                <div
+                  key={t.id}
+                  className={`bg-white rounded-3xl border shadow-sm overflow-hidden flex flex-col ${
+                    isHistoryCard ? 'border-slate-200 opacity-90' : 'border-slate-200'
+                  }`}
+                >
+                  {/* Ticket Top Banner */}
+                  <div
+                    className={`px-5 py-4 flex items-center justify-between gap-2 ${
+                      isHistoryCard ? 'bg-slate-800 text-white' : 'bg-[#0B192C] text-white'
                     }`}
                   >
-                    {t.status === 'BOARDED'
-                      ? 'BOARDED'
-                      : t.status === 'REFUNDED'
-                      ? 'REFUNDED'
-                      : t.status === 'CANCELLED'
-                      ? 'REPLACED'
-                      : 'READY TO BOARD'}
-                  </span>
-                </div>
-
-                {/* QR & Core Info */}
-                <div className="p-5 flex-1 flex flex-col gap-4">
-                  {/* New ticket rescheduled callout */}
-                  {previousTicket && t.status === 'PAID' && (
-                    <div className="px-3.5 py-2.5 rounded-2xl bg-[#E6F4F1] border border-[#B2E3D8] text-xs text-[#008767] font-semibold flex items-center justify-between gap-2">
-                      <span>
-                        Rescheduled from <strong>{formatReadableDate(previousTicket.serviceDate)}</strong> → New Date:{' '}
-                        <strong>{formatReadableDate(t.serviceDate)}</strong>
-                      </span>
-                    </div>
-                  )}
-
-                  {/* Old replaced ticket callout pointing straight to new date & code */}
-                  {isReplaced && (
-                    <div className="px-3.5 py-2.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1">
-                      <p className="font-bold">
-                        {replacementTicket
-                          ? `Moved to ${formatReadableDate(replacementTicket.serviceDate)} at ${formatHarareTime(replacementTicket.departureTime)}`
-                          : 'This ticket was rescheduled to another departure.'}
+                    <div className="min-w-0">
+                      <p className="text-[10px] font-bold uppercase tracking-widest text-emerald-400 truncate">
+                        {t.companyName} • {t.tripCode}
                       </p>
-                      {replacementTicket && (
-                        <div className="flex items-center justify-between gap-2 pt-0.5">
-                          <span className="text-[11px]">
-                            Use new Ticket Code: <strong className="font-mono text-[#008767]">{replacementTicket.ticketCode}</strong>
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => setActiveTab('ACTIVE')}
-                            className="text-[11px] font-extrabold text-[#008767] hover:underline inline-flex items-center gap-0.5"
-                          >
-                            View New Ticket <ArrowRight className="w-3 h-3" />
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  <div className="flex flex-col sm:flex-row items-center gap-4">
-                    <div className="relative bg-slate-50 p-2.5 rounded-2xl border border-slate-200 shrink-0">
-                      <img
-                        src={t.qrCodeDataUrl}
-                        alt={`Boarding QR ${t.ticketCode}`}
-                        className={`w-36 h-36 object-contain bg-white rounded-xl ${
-                          isReplaced ? 'opacity-25 grayscale' : ''
-                        }`}
-                      />
-                      {isReplaced && (
-                        <div className="absolute inset-0 flex items-center justify-center">
-                          <span className="px-2.5 py-1 rounded-lg bg-red-600 text-white text-[10px] font-black uppercase tracking-wider -rotate-12 shadow">
-                            Replaced
-                          </span>
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="space-y-1.5 text-xs w-full">
-                      <p className="text-[10px] font-bold uppercase text-slate-400">Ticket Code</p>
-                      <p
-                        className={`font-mono text-xl font-black tracking-wider ${
-                          isReplaced ? 'text-slate-400 line-through' : 'text-[#008767]'
-                        }`}
-                      >
-                        {t.ticketCode}
-                      </p>
-                      <p className="font-bold text-sm text-[#0B192C] pt-1">{t.passengerName}</p>
-                      <p className="text-slate-500">
-                        {t.passengerPhone}
-                        {t.passengerIdLast4 ? ` • ID *${t.passengerIdLast4}` : ''}
-                      </p>
-                      <p className="text-slate-700 font-bold flex items-center gap-1 pt-1">
-                        <Clock className="w-3.5 h-3.5 text-[#008767]" />
-                        {formatReadableDate(t.serviceDate)} • {formatHarareTime(t.departureTime)}
+                      <p className="font-display font-extrabold text-base mt-0.5 truncate">
+                        {t.routeName}
                       </p>
                     </div>
+                    <span
+                      className={`px-2.5 py-1 rounded-full text-[10px] font-extrabold uppercase shrink-0 ${meta.badgeClass}`}
+                    >
+                      {meta.badgeLabel}
+                    </span>
                   </div>
 
-                  <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-100 text-xs space-y-1.5">
-                    <div className="flex items-start gap-2">
-                      <MapPin className="w-3.5 h-3.5 text-[#008767] mt-0.5 shrink-0" />
-                      <div>
-                        <span className="text-slate-400 font-semibold">Board: </span>
-                        <strong className="text-[#0B192C]">{t.originStopName}</strong>
+                  {/* QR & Core Info */}
+                  <div className="p-5 flex-1 flex flex-col gap-4">
+                    {/* New ticket rescheduled callout */}
+                    {previousTicket && meta.tab === 'ACTIVE' && (
+                      <div className="px-3.5 py-2.5 rounded-2xl bg-[#E6F4F1] border border-[#B2E3D8] text-xs text-[#008767] font-semibold flex items-center justify-between gap-2">
+                        <span>
+                          Rescheduled from <strong>{formatReadableDate(previousTicket.serviceDate)}</strong> → New Date:{' '}
+                          <strong>{formatReadableDate(t.serviceDate)}</strong>
+                        </span>
+                      </div>
+                    )}
+
+                    {/* Departed / Late grace notice */}
+                    {meta.state === 'DEPARTED_LATE' && (
+                      <div className="px-3.5 py-2.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-start gap-2">
+                        <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                        <span>
+                          Scheduled departure ({formatHarareTime(t.departureTime)} CAT) has passed. Show this pass to the conductor if the coach is delayed or you are boarding en-route.
+                        </span>
+                      </div>
+                    )}
+
+                    {/* Missed bus notice */}
+                    {meta.state === 'MISSED_BUS' && (
+                      <div className="px-3.5 py-2.5 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-800 font-semibold">
+                        Departure passed without boarding — this ticket is expired and kept here as your payment receipt.
+                      </div>
+                    )}
+
+                    {/* Old replaced ticket callout pointing straight to new date & code */}
+                    {meta.state === 'RESCHEDULED' && (
+                      <div className="px-3.5 py-2.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1">
+                        <p className="font-bold">
+                          {replacementTicket
+                            ? `Moved to ${formatReadableDate(replacementTicket.serviceDate)} at ${formatHarareTime(replacementTicket.departureTime)} CAT`
+                            : 'This ticket was rescheduled to another departure.'}
+                        </p>
+                        {replacementTicket && (
+                          <div className="flex items-center justify-between gap-2 pt-0.5">
+                            <span className="text-[11px]">
+                              New Ticket Code:{' '}
+                              <strong className="font-mono text-[#008767]">
+                                {replacementTicket.ticketCode}
+                              </strong>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setActiveTab('ACTIVE')}
+                              className="text-[11px] font-extrabold text-[#008767] hover:underline inline-flex items-center gap-0.5"
+                            >
+                              View Active Ticket <ArrowRight className="w-3 h-3" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="flex flex-col sm:flex-row items-center gap-4">
+                      <div className="relative bg-slate-50 p-2.5 rounded-2xl border border-slate-200 shrink-0">
+                        <img
+                          src={t.qrCodeDataUrl}
+                          alt={`Boarding QR ${t.ticketCode}`}
+                          className={`w-36 h-36 object-contain bg-white rounded-xl ${
+                            meta.qrDimmed ? 'opacity-25 grayscale' : ''
+                          }`}
+                        />
+                        {meta.qrDimmed && meta.qrStampLabel && (
+                          <div className="absolute inset-0 flex items-center justify-center">
+                            <span
+                              className={`px-2.5 py-1 rounded-lg text-[10px] font-black uppercase tracking-wider -rotate-12 shadow ${
+                                meta.qrStampClass || 'bg-slate-700 text-white'
+                              }`}
+                            >
+                              {meta.qrStampLabel}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="space-y-1.5 text-xs w-full">
+                        <p className="text-[10px] font-bold uppercase text-slate-400">Ticket Code</p>
+                        <p
+                          className={`font-mono text-xl font-black tracking-wider ${
+                            meta.strikethroughCode
+                              ? 'text-slate-400 line-through'
+                              : isHistoryCard
+                              ? 'text-slate-600'
+                              : 'text-[#008767]'
+                          }`}
+                        >
+                          {t.ticketCode}
+                        </p>
+                        <p className="font-bold text-sm text-[#0B192C] pt-1">{t.passengerName}</p>
+                        <p className="text-slate-500">
+                          {t.passengerPhone}
+                          {t.passengerIdLast4 ? ` • ID *${t.passengerIdLast4}` : ''}
+                        </p>
+                        <p className="text-slate-700 font-bold flex items-center gap-1 pt-1">
+                          <Clock className="w-3.5 h-3.5 text-[#008767]" />
+                          {formatReadableDate(t.serviceDate)} • {formatHarareTime(t.departureTime)} CAT
+                        </p>
                       </div>
                     </div>
-                    <div className="flex items-start gap-2">
-                      <MapPin className="w-3.5 h-3.5 text-orange-500 mt-0.5 shrink-0" />
-                      <div>
-                        <span className="text-slate-400 font-semibold">Drop-off: </span>
-                        <strong className="text-[#0B192C]">{t.destinationStopName}</strong>
+
+                    <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-100 text-xs space-y-1.5">
+                      <div className="flex items-start gap-2">
+                        <MapPin className="w-3.5 h-3.5 text-[#008767] mt-0.5 shrink-0" />
+                        <div>
+                          <span className="text-slate-400 font-semibold">Board: </span>
+                          <strong className="text-[#0B192C]">{t.originStopName}</strong>
+                        </div>
+                      </div>
+                      <div className="flex items-start gap-2">
+                        <MapPin className="w-3.5 h-3.5 text-orange-500 mt-0.5 shrink-0" />
+                        <div>
+                          <span className="text-slate-400 font-semibold">Drop-off: </span>
+                          <strong className="text-[#0B192C]">{t.destinationStopName}</strong>
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between pt-1.5 border-t border-slate-200/70">
+                        <span className="text-slate-500">
+                          Paid via <strong>{t.paymentMethod} USD</strong>
+                        </span>
+                        <span className="font-extrabold text-[#0B192C]">${t.fareAmount.toFixed(2)} USD</span>
                       </div>
                     </div>
-                    <div className="flex items-center justify-between pt-1.5 border-t border-slate-200/70">
-                      <span className="text-slate-500">
-                        Paid via <strong>{t.paymentMethod} USD</strong>
-                      </span>
-                      <span className="font-extrabold text-[#0B192C]">${t.fareAmount.toFixed(2)} USD</span>
-                    </div>
-                  </div>
 
-                  {t.status === 'BOARDED' && t.boardedAt && (
-                    <div className="px-3 py-2 rounded-xl bg-[#E6F4F1] text-[#008767] text-[11px] font-bold flex items-center gap-1.5">
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      <span>
-                        Scanned &amp; Boarded at {t.boardedStopName || t.originStopName} (
-                        {new Date(t.boardedAt).toLocaleTimeString()})
-                      </span>
-                    </div>
-                  )}
+                    {(meta.state === 'ON_BOARD' || meta.state === 'COMPLETED') && t.boardedAt && (
+                      <div className="px-3 py-2 rounded-xl bg-[#E6F4F1] text-[#008767] text-[11px] font-bold flex items-center gap-1.5">
+                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                        <span>
+                          {meta.state === 'COMPLETED' ? 'Travelled • ' : 'Scanned & '}Boarded at{' '}
+                          {t.boardedStopName || t.originStopName} ({formatHarareTime(t.boardedAt)} CAT)
+                        </span>
+                      </div>
+                    )}
 
-                  {t.status === 'REFUNDED' && (
-                    <div className="px-3 py-2 rounded-xl bg-sky-50 border border-sky-200 text-sky-800 text-[11px] font-bold">
-                      Operator cancelled departure ({t.refundReason || 'Schedule disruption'}) — Full ${t.fareAmount.toFixed(2)} USD refund eligible.
-                    </div>
-                  )}
+                    {meta.state === 'REFUNDED' && (
+                      <div className="px-3 py-2 rounded-xl bg-sky-50 border border-sky-200 text-sky-800 text-[11px] font-bold">
+                        Operator cancelled departure ({t.refundReason || 'Schedule disruption'}) — Full $
+                        {t.fareAmount.toFixed(2)} USD refund
+                        {t.refundStatus === 'PAID' && t.refundPayoutRef
+                          ? ` paid (Ref: ${t.refundPayoutRef}).`
+                          : ' eligible.'}
+                      </div>
+                    )}
 
-                  {!isReplaced && (
+                    {/* Action Bar */}
                     <div className="flex flex-wrap gap-2 mt-auto pt-1">
-                      {t.status === 'PAID' && (
+                      {meta.canReschedule && (
                         <button
                           type="button"
                           onClick={() => openRescheduleModal(t)}
@@ -608,25 +839,29 @@ export default function MyBusTicketsPage() {
                           <CalendarClock className="w-3.5 h-3.5" /> Reschedule
                         </button>
                       )}
-                      <button
-                        type="button"
-                        onClick={() => copyToken(t)}
-                        className="flex-1 py-2.5 rounded-xl border border-slate-200 hover:border-[#008767] text-xs font-bold text-slate-700 inline-flex items-center justify-center gap-1.5 transition"
-                      >
-                        <Copy className="w-3.5 h-3.5 text-[#008767]" />
-                        <span>{copiedId === t.id ? 'Copied!' : 'Copy Ticket'}</span>
-                      </button>
+                      {meta.canCopyQr && (
+                        <button
+                          type="button"
+                          onClick={() => copyToken(t)}
+                          className="flex-1 py-2.5 rounded-xl border border-slate-200 hover:border-[#008767] text-xs font-bold text-slate-700 inline-flex items-center justify-center gap-1.5 transition"
+                        >
+                          <Copy className="w-3.5 h-3.5 text-[#008767]" />
+                          <span>{copiedId === t.id ? 'Copied!' : 'Copy Ticket'}</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => window.print()}
-                        className="px-3.5 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-bold text-slate-700 inline-flex items-center gap-1.5 transition"
+                        className={`${
+                          !meta.canCopyQr ? 'flex-1 justify-center' : ''
+                        } px-3.5 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-bold text-slate-700 inline-flex items-center gap-1.5 transition`}
                       >
-                        <Printer className="w-3.5 h-3.5" /> Print
+                        <Printer className="w-3.5 h-3.5" />{' '}
+                        {isHistoryCard ? 'Print Receipt' : 'Print'}
                       </button>
                     </div>
-                  )}
+                  </div>
                 </div>
-              </div>
               );
             })}
           </div>

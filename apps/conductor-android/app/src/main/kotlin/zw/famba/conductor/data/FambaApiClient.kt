@@ -35,6 +35,13 @@ interface FambaConductorApi {
     tripId: String,
     scans: List<OfflineScanPayloadItem>,
   ): SyncScansResponseDto
+
+  suspend fun updateTripLifecycle(
+    baseUrl: String,
+    token: String,
+    tripId: String,
+    request: TripLifecycleRequest,
+  ): TripLifecycleResponseDto
 }
 
 class OkHttpFambaApiClient : FambaConductorApi {
@@ -122,6 +129,21 @@ class OkHttpFambaApiClient : FambaConductorApi {
       .post(body.toRequestBody(jsonMediaType))
       .build()
     return execute(req, SyncScansResponseDto.serializer())
+  }
+
+  override suspend fun updateTripLifecycle(
+    baseUrl: String,
+    token: String,
+    tripId: String,
+    request: TripLifecycleRequest,
+  ): TripLifecycleResponseDto {
+    val body = json.encodeToString(TripLifecycleRequest.serializer(), request)
+    val req = Request.Builder()
+      .url("${baseUrl.trimEnd('/')}/api/bus/conductor/trips/$tripId/lifecycle")
+      .header("Authorization", "Bearer $token")
+      .patch(body.toRequestBody(jsonMediaType))
+      .build()
+    return execute(req, TripLifecycleResponseDto.serializer())
   }
 
   private suspend fun <T> execute(request: Request, dataSerializer: KSerializer<T>): T {

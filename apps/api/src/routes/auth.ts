@@ -28,7 +28,17 @@ const router = Router();
 // VALIDATION RULES
 // ──────────────────────────────────────────────
 const registerValidation = [
-  body('email').isEmail().normalizeEmail().withMessage('Valid email required'),
+  body('email')
+    .trim()
+    .isEmail()
+    .normalizeEmail({
+      gmail_remove_dots: false,
+      gmail_remove_subaddress: false,
+      outlookdotcom_remove_subaddress: false,
+      yahoo_remove_subaddress: false,
+      icloud_remove_subaddress: false,
+    })
+    .withMessage('Valid email required'),
   body('password').isLength({ min: 8 }).withMessage('Password must be at least 8 characters'),
   body('firstName').trim().notEmpty().withMessage('First name is required'),
   body('lastName').trim().notEmpty().withMessage('Last name is required'),
@@ -36,7 +46,7 @@ const registerValidation = [
 ];
 
 const loginValidation = [
-  body('email').isEmail().normalizeEmail().withMessage('Valid email required'),
+  body('email').trim().isEmail().withMessage('Valid email required'),
   body('password').notEmpty().withMessage('Password is required'),
 ];
 
@@ -154,9 +164,18 @@ router.post('/register', registerValidation, validate, async (req: Request, res:
 // ──────────────────────────────────────────────
 router.post('/login', loginValidation, validate, async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const { email, password } = req.body;
+    const rawEmail = String(req.body.email || '').trim().toLowerCase();
+    const { password } = req.body;
 
-    const user = await prisma.user.findUnique({ where: { email } });
+    let user = await prisma.user.findUnique({ where: { email: rawEmail } });
+    // Backward-compatible fallback for older accounts created before gmail_remove_dots was disabled
+    if (!user && (rawEmail.endsWith('@gmail.com') || rawEmail.endsWith('@googlemail.com'))) {
+      const [localPart, domain] = rawEmail.split('@');
+      const dotlessEmail = `${localPart.replace(/\./g, '')}@${domain}`;
+      if (dotlessEmail !== rawEmail) {
+        user = await prisma.user.findUnique({ where: { email: dotlessEmail } });
+      }
+    }
     if (!user || !user.password) {
       throw new ApiError(401, 'Invalid email or password.');
     }

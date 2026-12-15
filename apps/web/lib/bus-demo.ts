@@ -124,6 +124,8 @@ export interface BusTicketRecord {
   busName: string;
   fleetNumber: string;
   departureTime: string;
+  estimatedArrivalTime?: string | null;
+  tripStatus?: 'SCHEDULED' | 'BOARDING' | 'DEPARTED' | 'COMPLETED' | 'CANCELLED';
   serviceDate: string;
   buyerUserId: string;
   ticketCode: string;

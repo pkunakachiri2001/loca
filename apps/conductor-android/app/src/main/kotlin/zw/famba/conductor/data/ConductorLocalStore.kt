@@ -10,6 +10,8 @@ interface ConductorLocalStore {
 
   fun saveManifest(manifest: TripManifestResponseDto)
   fun getManifest(tripId: String): CachedTripManifest?
+  fun getCachedManifestTripIds(): Set<String>
+  fun updateManifestTripStatus(tripId: String, status: String)
 
   fun findTicketByQrOrCode(tripId: String, rawInput: String): ManifestTicketDto?
   fun markTicketBoardedLocally(
@@ -23,6 +25,7 @@ interface ConductorLocalStore {
   fun hasPendingScanForTokenOrCode(tripId: String, qrToken: String?, ticketCode: String?): Boolean
   fun getUnsyncedScans(tripId: String): List<PendingScanRecord>
   fun getUnsyncedScanCount(tripId: String): Int
+  fun getTotalUnsyncedScanCount(): Int
   fun getTripIdsWithPendingScans(): List<String>
   fun markPendingScansSynced(results: List<SyncScanResultItem>)
   fun clearAll()

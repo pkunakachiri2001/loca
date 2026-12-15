@@ -51,8 +51,14 @@ data class BusStopDto(
   val id: String = "",
   val stopOrder: Int = 0,
   val stopName: String = "",
+  val cityName: String? = null,
   val city: String? = null,
-)
+  val boardingPoint: String? = null,
+  val offsetMinutes: Int = 0,
+) {
+  val displayName: String
+    get() = stopName.ifBlank { cityName.orEmpty() }.ifBlank { city.orEmpty() }
+}
 
 @Serializable
 data class BusRouteSummaryDto(
@@ -82,6 +88,7 @@ data class ConductorTripSummaryDto(
   val tripCode: String,
   val serviceDate: String = "",
   val departureTime: String = "",
+  val estimatedArrivalTime: String? = null,
   val status: String = "SCHEDULED",
   val onlineSeatCap: Int = 0,
   val totalCapacity: Int = 0,
@@ -104,6 +111,7 @@ data class ManifestTripDto(
   val tripCode: String,
   val serviceDate: String = "",
   val departureTime: String = "",
+  val estimatedArrivalTime: String? = null,
   val status: String = "SCHEDULED",
   val onlineSeatCap: Int = 0,
   val totalCapacity: Int = 0,
@@ -158,6 +166,23 @@ data class ScanTicketRequest(
   val stopName: String? = null,
   val deviceId: String? = null,
   val clientScanId: String,
+  val lateOriginOverride: Boolean = false,
+  val auditNote: String? = null,
+)
+
+@Serializable
+data class TripLifecycleRequest(
+  val action: String,
+  val stopName: String? = null,
+  val delayMinutes: Int? = null,
+  val note: String? = null,
+)
+
+@Serializable
+data class TripLifecycleResponseDto(
+  val tripId: String = "",
+  val status: String = "SCHEDULED",
+  val manifestVersion: Int = 1,
 )
 
 @Serializable
@@ -180,6 +205,8 @@ data class ScanVerdictDto(
   val idempotentReplay: Boolean = false,
   val conflict: Boolean = false,
   val wasOfflineVerified: Boolean = false,
+  val requiresLateOriginConfirmation: Boolean = false,
+  val pendingRawInput: String? = null,
   val ticket: ScanTicketSnapshotDto? = null,
 )
 
@@ -191,6 +218,8 @@ data class OfflineScanPayloadItem(
   val scannedAt: String,
   val stopName: String? = null,
   val deviceId: String? = null,
+  val lateOriginOverride: Boolean = false,
+  val auditNote: String? = null,
 )
 
 @Serializable

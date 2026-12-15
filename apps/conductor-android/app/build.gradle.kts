@@ -12,8 +12,8 @@ android {
     applicationId = "zw.famba.conductor"
     minSdk = 26
     targetSdk = 35
-    versionCode = 2
-    versionName = "1.1.0"
+    versionCode = 5
+    versionName = "1.4.0"
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     buildConfigField("String", "DEFAULT_API_BASE_URL", "\"https://api.famba.co.zw\"")
   }

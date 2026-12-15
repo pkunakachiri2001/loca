@@ -28,10 +28,20 @@ async function handler(req: NextRequest, { params }: { params: Params }) {
   const search = req.nextUrl.search ?? '';
   const targetUrl = `${backendBase}/api/${path}${search}`;
 
-  // Forward headers, drop hop-by-hop headers and content-length
+  // Forward headers, drop hop-by-hop headers, content-length, and accept-encoding
+  // (Node fetch auto-decompresses upstream bodies; forwarding content-encoding causes ERR_CONTENT_DECODING_FAILED in browsers)
   const forwardHeaders: Record<string, string> = {};
   req.headers.forEach((value, key) => {
-    if (!['host', 'connection', 'transfer-encoding', 'keep-alive', 'content-length'].includes(key.toLowerCase())) {
+    if (
+      ![
+        'host',
+        'connection',
+        'transfer-encoding',
+        'keep-alive',
+        'content-length',
+        'accept-encoding',
+      ].includes(key.toLowerCase())
+    ) {
       forwardHeaders[key] = value;
     }
   });
@@ -50,8 +60,16 @@ async function handler(req: NextRequest, { params }: { params: Params }) {
 
     const resHeaders = new Headers();
     backendRes.headers.forEach((value, key) => {
-      if (!['transfer-encoding', 'connection'].includes(key.toLowerCase())) {
-        resHeaders.set(key, value);
+      if (
+        ![
+          'transfer-encoding',
+          'connection',
+          'keep-alive',
+          'content-encoding',
+          'content-length',
+        ].includes(key.toLowerCase())
+      ) {
+        resHeaders.append(key, value);
       }
     });
 
