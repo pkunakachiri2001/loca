@@ -148,6 +148,9 @@ fun ScannerHubScreen(
   val tripTimeLabel = remember(manifest?.trip?.departureTime) {
     formatHarareTime(manifest?.trip?.departureTime)
   }
+  val tripDayLabel = remember(manifest?.trip?.serviceDate) {
+    formatShortDayPrefix(parseServiceDate(manifest?.trip?.serviceDate))
+  }
 
   Scaffold(
     containerColor = FambaSurface,
@@ -203,7 +206,12 @@ fun ScannerHubScreen(
               }
             }
             Text(
-              text = "$tripTimeLabel CAT • $boardedCount/$totalPaid boarded",
+              text = buildString {
+                if (tripDayLabel.isNotBlank()) {
+                  append("$tripDayLabel • ")
+                }
+                append("$tripTimeLabel CAT • $boardedCount/$totalPaid boarded")
+              },
               style = MaterialTheme.typography.bodySmall,
               color = Color.White.copy(alpha = 0.76f),
               maxLines = 1,
@@ -378,6 +386,7 @@ fun ScannerHubScreen(
       if (verdict != null) {
         FullScreenGateVerdict(
           verdict = verdict,
+          currentRouteEndpoints = endpoints,
           onDismiss = onDismissVerdict,
           onApproveLateOrigin = onApproveLateOrigin,
           onRejectLateOrigin = onRejectLateOrigin,
@@ -755,11 +764,42 @@ private fun ScanTabContent(
 @Composable
 private fun FullScreenGateVerdict(
   verdict: ScanVerdictDto,
+  currentRouteEndpoints: RouteEndpoints,
   onDismiss: () -> Unit,
   onApproveLateOrigin: () -> Unit,
   onRejectLateOrigin: () -> Unit,
 ) {
   val isAmberLateOrigin = verdict.requiresLateOriginConfirmation || verdict.result == "LATE_ORIGIN_CONFIRM"
+  val ticket = verdict.ticket
+  val expectedSchedule = remember(verdict) {
+    if (verdict.result == "WRONG_TRIP" && ticket != null) {
+      formatExpectedSchedule(
+        departureIso = ticket.expectedDepartureTime,
+        serviceDate = ticket.expectedServiceDate,
+        tripCode = ticket.expectedTripCode ?: verdict.message,
+      )
+    } else {
+      null
+    }
+  }
+
+  val isWrongDateSameBus = remember(verdict, currentRouteEndpoints) {
+    if (verdict.result != "WRONG_TRIP" || ticket == null) return@remember false
+    val tOrigin = parseStopLabel(ticket.originStopName).city
+    val tDest = parseStopLabel(ticket.destinationStopName).city
+    val expectedRoute = sanitizeDisplayText(ticket.expectedRouteName)
+    val currentRouteClean = "${currentRouteEndpoints.origin} to ${currentRouteEndpoints.destination}".trim()
+    (expectedRoute.isNotBlank() && expectedRoute.equals(currentRouteClean, ignoreCase = true)) ||
+      (tOrigin.isNotBlank() && tDest.isNotBlank() &&
+        tOrigin.equals(currentRouteEndpoints.origin, ignoreCase = true) &&
+        tDest.equals(currentRouteEndpoints.destination, ignoreCase = true))
+  }
+
+  val isDifferentBus = remember(verdict, currentRouteEndpoints, isWrongDateSameBus) {
+    verdict.result == "WRONG_TRIP" && ticket != null && !isWrongDateSameBus &&
+      (ticket.originStopName.isNotBlank() || !ticket.expectedRouteName.isNullOrBlank())
+  }
+
   val bg = when {
     isAmberLateOrigin -> FambaAmber
     verdict.valid -> FambaEmerald
@@ -770,6 +810,8 @@ private fun FullScreenGateVerdict(
     verdict.valid && verdict.wasOfflineVerified -> "BOARDED (OFFLINE)"
     verdict.valid -> "VALID — ADMIT PASSENGER"
     verdict.result == "ALREADY_BOARDED" -> "ALREADY SCANNED"
+    verdict.result == "WRONG_TRIP" && isWrongDateSameBus -> "WRONG DATE"
+    verdict.result == "WRONG_TRIP" && isDifferentBus -> "WRONG BUS"
     verdict.result == "WRONG_TRIP" -> "WRONG BUS / DATE"
     verdict.result == "TOO_EARLY" -> "TOO EARLY TO BOARD"
     verdict.result == "TRIP_CLOSED" -> "BOARDING CLOSED"
@@ -778,13 +820,20 @@ private fun FullScreenGateVerdict(
     else -> "TICKET REJECTED"
   }
 
-  val ticket = verdict.ticket
-  val subtitleText = remember(verdict) {
-    if (verdict.result == "ALREADY_BOARDED" && ticket != null && !ticket.boardedAt.isNullOrBlank()) {
-      val stopClean = parseStopLabel(ticket.boardedStopName ?: ticket.originStopName).city.ifBlank { "departure" }
-      "Already boarded at $stopClean • ${formatHarareTime(ticket.boardedAt)} CAT"
-    } else {
-      verdict.message
+  val subtitleText = remember(verdict, expectedSchedule, isWrongDateSameBus, isDifferentBus) {
+    when {
+      verdict.result == "ALREADY_BOARDED" && ticket != null && !ticket.boardedAt.isNullOrBlank() -> {
+        val stopClean = parseStopLabel(ticket.boardedStopName ?: ticket.originStopName).city.ifBlank { "departure" }
+        "Boarded at $stopClean • ${formatHarareTime(ticket.boardedAt)} CAT"
+      }
+      verdict.result == "WRONG_TRIP" -> {
+        when {
+          isWrongDateSameBus -> "Same route, but booked for a different day."
+          isDifferentBus -> "This pass belongs to another coach."
+          else -> "This ticket is not valid for this departure."
+        }
+      }
+      else -> sanitizeDisplayText(verdict.message)
     }
   }
 
@@ -886,6 +935,33 @@ private fun FullScreenGateVerdict(
                     maxLines = 1,
                     softWrap = false,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                  )
+                }
+              }
+            }
+
+            // Prominent Scheduled Departure highlight when passenger scanned onto wrong bus/date
+            if (!expectedSchedule.isNullOrBlank()) {
+              Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = Color.White.copy(alpha = 0.20f),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.32f)),
+              ) {
+                Column(
+                  modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                  verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                  Text(
+                    text = "SCHEDULED FOR",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White.copy(alpha = 0.80f),
+                  )
+                  Text(
+                    text = expectedSchedule,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = Color.White,
                   )
                 }
               }

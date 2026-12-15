@@ -72,6 +72,73 @@ fun formatRelativeDateBadge(date: LocalDate?, today: LocalDate = todayHarareDate
   }
 }
 
+fun formatShortDayPrefix(date: LocalDate?, today: LocalDate = todayHarareDate()): String {
+  if (date == null) return ""
+  return when (date) {
+    today -> "Today"
+    today.plusDays(1) -> "Tomorrow"
+    today.minusDays(1) -> "Yesterday"
+    else -> formatDayHeader(date)
+  }
+}
+
+/**
+ * Strips OEM-broken arrow glyphs (which render as `'n` on some devices) and removes
+ * redundant all-caps verdict prefixes already displayed in the big headline.
+ */
+fun sanitizeDisplayText(raw: String?): String {
+  if (raw.isNullOrBlank()) return ""
+  return raw
+    .replace(Regex("""^(?:WRONG BUS / TRIP|WRONG BUS / DATE|DUPLICATE TICKET)\s*[—–-]\s*""", RegexOption.IGNORE_CASE), "")
+    .replace(Regex("""\s*(?:→|->|â†’)\s*"""), " to ")
+    .replace(Regex("""\s*\(FMB-[A-Z0-9-]+\)"""), "")
+    .trim()
+}
+
+/**
+ * Formats an expected ticket departure into an unmistakable, human-friendly schedule string
+ * like "Tomorrow • Wed, 16 Dec • 06:00 AM CAT". Falls back to parsing FMB-YYMMDD-HHMM codes
+ * if only a trip code is present.
+ */
+fun formatExpectedSchedule(
+  departureIso: String?,
+  serviceDate: String? = null,
+  tripCode: String? = null,
+  today: LocalDate = todayHarareDate(),
+): String? {
+  if (!departureIso.isNullOrBlank()) {
+    val zoned = runCatching { Instant.parse(departureIso.trim()).atZone(HARARE_ZONE) }.getOrNull()
+    if (zoned != null) {
+      val dateLabel = formatRelativeDateBadge(zoned.toLocalDate(), today)
+      val timeLabel = zoned.format(TIME_12H_FMT)
+      return "$dateLabel • $timeLabel CAT"
+    }
+  }
+
+  val parsedDate = parseServiceDate(serviceDate)
+  if (parsedDate != null) {
+    return formatRelativeDateBadge(parsedDate, today)
+  }
+
+  // Fallback for legacy responses carrying only FMB-YYMMDD-HHMM-... trip code
+  val codeMatch = Regex("""FMB-(\d{2})(\d{2})(\d{2})-(\d{2})(\d{2})""").find(tripCode.orEmpty())
+  if (codeMatch != null) {
+    val (yy, mm, dd, hh, min) = codeMatch.destructured
+    val date = runCatching { LocalDate.of(2000 + yy.toInt(), mm.toInt(), dd.toInt()) }.getOrNull()
+    val hour24 = hh.toIntOrNull() ?: 0
+    val amPm = if (hour24 >= 12) "PM" else "AM"
+    val hour12 = when {
+      hour24 == 0 -> 12
+      hour24 > 12 -> hour24 - 12
+      else -> hour24
+    }
+    val timeStr = "${hour12.toString().padStart(2, '0')}:$min $amPm CAT"
+    return if (date != null) "${formatRelativeDateBadge(date, today)} • $timeStr" else timeStr
+  }
+
+  return null
+}
+
 /**
  * Splits a combined stop label like "Harare (Roadport Terminal)" into
  * city="Harare" and terminal="Roadport Terminal" so UI rows stay crisp on 360dp phones.
