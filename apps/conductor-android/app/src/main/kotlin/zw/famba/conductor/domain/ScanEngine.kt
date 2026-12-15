@@ -375,14 +375,19 @@ class ScanEngine(
 
       val payload = verify.payload
       if (payload.tr != tripId) {
+        val otherTrip = store.getTripSummaries().firstOrNull { it.id == payload.tr }
         return ScanVerdictDto(
           valid = false,
           result = "WRONG_TRIP",
-          message = "Wrong bus or departure! Ticket ${payload.c} belongs to a different trip.",
+          message = "Ticket belongs to another departure.",
           wasOfflineVerified = true,
           ticket = ScanTicketSnapshotDto(
             id = payload.t,
             ticketCode = payload.c,
+            expectedRouteName = otherTrip?.route?.name,
+            expectedServiceDate = otherTrip?.serviceDate,
+            expectedDepartureTime = otherTrip?.departureTime,
+            expectedTripCode = otherTrip?.tripCode,
           ),
         )
       }

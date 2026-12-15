@@ -162,7 +162,7 @@ export default function BusOperatorPortalPage() {
     reason: 'Public Holiday / Fleet Maintenance',
   });
 
-  // Conductor Creation Form (DEC-07 / DEC-08)
+  // Conductor Creation & Edit/Password Reset State (DEC-07 / DEC-08)
   const [newConductor, setNewConductor] = useState({
     firstName: '',
     lastName: '',
@@ -171,6 +171,16 @@ export default function BusOperatorPortalPage() {
     employeeCode: '',
     password: 'Password123!',
   });
+  const [editingConductor, setEditingConductor] = useState<BusConductorRecord | null>(null);
+  const [editConductorForm, setEditConductorForm] = useState({
+    firstName: '',
+    lastName: '',
+    email: '',
+    phone: '',
+    employeeCode: '',
+    newPassword: '',
+  });
+  const [savingEditConductor, setSavingEditConductor] = useState(false);
 
   // Per-Company Paynow USD Credentials & Policy Form (DEC-14, DEC-15, DEC-16, DEC-17)
   const [paynowForm, setPaynowForm] = useState({
@@ -1218,6 +1228,78 @@ export default function BusOperatorPortalPage() {
       flash('Conductor login created and bound strictly to your bus company.');
     } catch (err: any) {
       alert(err?.response?.data?.message || 'Failed to create conductor.');
+    }
+  };
+
+  const openEditConductorModal = (conductor: BusConductorRecord) => {
+    setEditingConductor(conductor);
+    setEditConductorForm({
+      firstName: conductor.user.firstName || '',
+      lastName: conductor.user.lastName || '',
+      email: conductor.user.email || '',
+      phone: conductor.user.phone || '',
+      employeeCode: conductor.employeeCode || '',
+      newPassword: '',
+    });
+  };
+
+  const handleSaveEditConductor = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingConductor) return;
+    if (!editConductorForm.firstName.trim() || !editConductorForm.lastName.trim() || !editConductorForm.email.trim()) {
+      alert('First name, last name, and email are required.');
+      return;
+    }
+    if (editConductorForm.newPassword && editConductorForm.newPassword.length < 8) {
+      alert('New password must be at least 8 characters.');
+      return;
+    }
+
+    setSavingEditConductor(true);
+    try {
+      const payload: Record<string, any> = {
+        firstName: editConductorForm.firstName.trim(),
+        lastName: editConductorForm.lastName.trim(),
+        email: editConductorForm.email.trim().toLowerCase(),
+        phone: editConductorForm.phone.trim(),
+        employeeCode: editConductorForm.employeeCode.trim().toUpperCase(),
+      };
+      if (editConductorForm.newPassword) {
+        payload.newPassword = editConductorForm.newPassword;
+      }
+
+      if (!usingPreviewMode) {
+        const res = await apiClient.patch(`/bus/ops/conductors/${editingConductor.id}`, payload);
+        await syncData();
+        flash(res.data?.message || 'Conductor details updated.');
+      } else {
+        const conductors = state.conductors.map((c) =>
+          c.id === editingConductor.id
+            ? {
+                ...c,
+                employeeCode: payload.employeeCode || c.employeeCode,
+                user: {
+                  ...c.user,
+                  firstName: payload.firstName,
+                  lastName: payload.lastName,
+                  email: payload.email,
+                  phone: payload.phone,
+                },
+              }
+            : c
+        );
+        persistLocal({ ...state, conductors });
+        flash(
+          payload.newPassword
+            ? 'Conductor profile updated and password reset.'
+            : 'Conductor details updated.'
+        );
+      }
+      setEditingConductor(null);
+    } catch (err: any) {
+      alert(err?.response?.data?.message || 'Failed to update conductor.');
+    } finally {
+      setSavingEditConductor(false);
     }
   };
 
@@ -3031,16 +3113,26 @@ export default function BusOperatorPortalPage() {
                       {c.user.email} • {c.user.phone || 'No phone'}
                     </p>
                   </div>
-                  <button
-                    onClick={() => handleToggleConductor(c)}
-                    className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition ${
-                      c.isActive
-                        ? 'border-red-200 bg-red-50 text-red-600 hover:bg-red-100'
-                        : 'border-emerald-200 bg-[#E6F4F1] text-[#008767]'
-                    }`}
-                  >
-                    {c.isActive ? 'Revoke Access' : 'Reactivate'}
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => openEditConductorModal(c)}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-bold border border-slate-200 bg-slate-50 text-slate-700 hover:border-[#008767] hover:text-[#008767] transition"
+                    >
+                      <Pencil className="w-3.5 h-3.5" /> Edit / Reset
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleToggleConductor(c)}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition ${
+                        c.isActive
+                          ? 'border-red-200 bg-red-50 text-red-600 hover:bg-red-100'
+                          : 'border-emerald-200 bg-[#E6F4F1] text-[#008767]'
+                      }`}
+                    >
+                      {c.isActive ? 'Revoke Access' : 'Reactivate'}
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>
@@ -4086,6 +4178,120 @@ export default function BusOperatorPortalPage() {
               </div>
             )}
           </div>
+        </div>
+      )}
+
+      {/* Edit Conductor / Reset Password Modal */}
+      {editingConductor && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSaveEditConductor}
+            className="bg-white rounded-3xl max-w-md w-full p-6 border border-slate-200 shadow-2xl space-y-4"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#E6F4F1] text-[#008767] text-[10px] font-bold uppercase tracking-wider mb-1">
+                  <KeyRound className="w-3 h-3" /> Conductor Account
+                </div>
+                <h3 className="font-display font-extrabold text-lg text-[#0B192C]">
+                  Edit {editingConductor.user.firstName} {editingConductor.user.lastName}
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Fix email typos, update staff details, or set a new password for the conductor app.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingConductor(null)}
+                className="p-1.5 rounded-xl hover:bg-slate-100 text-slate-500"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[10px] font-bold uppercase text-slate-500 mb-1">First Name</label>
+                <input
+                  required
+                  value={editConductorForm.firstName}
+                  onChange={(e) => setEditConductorForm({ ...editConductorForm, firstName: e.target.value })}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-bold uppercase text-slate-500 mb-1">Last Name</label>
+                <input
+                  required
+                  value={editConductorForm.lastName}
+                  onChange={(e) => setEditConductorForm({ ...editConductorForm, lastName: e.target.value })}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-[10px] font-bold uppercase text-slate-500 mb-1">Login Email</label>
+              <input
+                required
+                type="email"
+                value={editConductorForm.email}
+                onChange={(e) => setEditConductorForm({ ...editConductorForm, email: e.target.value })}
+                className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[10px] font-bold uppercase text-slate-500 mb-1">Phone</label>
+                <input
+                  value={editConductorForm.phone}
+                  onChange={(e) => setEditConductorForm({ ...editConductorForm, phone: e.target.value })}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-bold uppercase text-slate-500 mb-1">Staff ID</label>
+                <input
+                  value={editConductorForm.employeeCode}
+                  onChange={(e) => setEditConductorForm({ ...editConductorForm, employeeCode: e.target.value })}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold uppercase"
+                />
+              </div>
+            </div>
+
+            <div className="pt-2 border-t border-slate-100">
+              <label className="block text-[10px] font-bold uppercase text-slate-500 mb-1">
+                Reset Password (optional — leave blank to keep current)
+              </label>
+              <input
+                type="password"
+                minLength={8}
+                value={editConductorForm.newPassword}
+                onChange={(e) => setEditConductorForm({ ...editConductorForm, newPassword: e.target.value })}
+                placeholder="Enter new password (min 8 characters)"
+                className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold"
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setEditingConductor(null)}
+                className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold text-slate-600 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={savingEditConductor}
+                className="px-4 py-2 rounded-xl bg-[#008767] hover:bg-[#007358] disabled:opacity-60 text-white text-xs font-extrabold inline-flex items-center gap-1.5"
+              >
+                {savingEditConductor && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                Save Changes
+              </button>
+            </div>
+          </form>
         </div>
       )}
 

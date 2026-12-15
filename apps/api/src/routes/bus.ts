@@ -536,18 +536,44 @@ async function resolveScanVerdict(params: {
         notes: `Ticket belongs to trip ${ticket.trip?.tripCode || ticket.tripId}`,
       },
     });
+    const cleanExpectedRoute = String(ticket.trip?.route?.name || 'another route')
+      .replace(/\s*(?:→|->|â†’)\s*/g, ' to ')
+      .trim();
+    const expectedServiceDate = ticket.trip?.serviceDate ? formatIsoDate(ticket.trip.serviceDate) : null;
+    const expectedWhen = ticket.trip?.departureTime
+      ? `${new Intl.DateTimeFormat('en-US', {
+          timeZone: 'Africa/Harare',
+          weekday: 'short',
+          day: 'numeric',
+          month: 'short',
+        }).format(new Date(ticket.trip.departureTime))} at ${new Intl.DateTimeFormat('en-US', {
+          timeZone: 'Africa/Harare',
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: true,
+        }).format(new Date(ticket.trip.departureTime))} CAT`
+      : null;
+    const sameRoute = Boolean(ticket.trip?.routeId && trip.routeId && ticket.trip.routeId === trip.routeId);
+    const cleanMessage = expectedWhen
+      ? sameRoute
+        ? `Booked for ${expectedWhen}.`
+        : `Booked for ${cleanExpectedRoute} • ${expectedWhen}.`
+      : `Booked for ${cleanExpectedRoute}.`;
+
     return {
       ok: false,
       result: 'WRONG_TRIP',
-      message: `WRONG BUS / TRIP — Ticket is booked for ${ticket.trip?.route?.name || 'another route'} (${ticket.trip?.tripCode || ticket.tripId}).`,
+      message: cleanMessage,
       ticket: {
         id: ticket.id,
         ticketCode: ticket.ticketCode,
         passengerName: ticket.passengerName,
         originStopName: ticket.originStopName,
         destinationStopName: ticket.destinationStopName,
-        expectedTripCode: ticket.trip?.tripCode,
-        expectedDepartureTime: ticket.trip?.departureTime,
+        expectedRouteName: cleanExpectedRoute,
+        expectedServiceDate,
+        expectedTripCode: ticket.trip?.tripCode || null,
+        expectedDepartureTime: ticket.trip?.departureTime || null,
       },
     };
   }
@@ -2987,6 +3013,109 @@ router.post(
         success: true,
         message: 'Conductor account created and linked to your bus company.',
         data: { ...staff, user },
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+router.patch(
+  '/ops/conductors/:staffId',
+  authenticate,
+  authorize('BUS_OPERATOR', 'ADMIN'),
+  async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const companyId = await resolveOperatorCompanyId(req);
+      const { staffId } = req.params;
+      const { firstName, lastName, email, phone, employeeCode, newPassword } = req.body;
+
+      const staff = await prisma.busStaff.findUnique({
+        where: { id: staffId },
+        include: { user: true },
+      });
+      if (!staff || staff.companyId !== companyId) {
+        throw new ApiError(404, 'Conductor not found in your company.');
+      }
+
+      const userPatch: Record<string, any> = {};
+      if (firstName !== undefined) {
+        const cleanFirst = String(firstName).trim();
+        if (!cleanFirst) throw new ApiError(400, 'First name cannot be empty.');
+        userPatch.firstName = cleanFirst;
+      }
+      if (lastName !== undefined) {
+        const cleanLast = String(lastName).trim();
+        if (!cleanLast) throw new ApiError(400, 'Last name cannot be empty.');
+        userPatch.lastName = cleanLast;
+      }
+      if (phone !== undefined) {
+        userPatch.phone = phone ? String(phone).trim() : null;
+      }
+      if (email !== undefined) {
+        const normalizedEmail = String(email).trim().toLowerCase();
+        if (!normalizedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+          throw new ApiError(400, 'A valid email address is required.');
+        }
+        if (normalizedEmail !== staff.user?.email) {
+          const existing = await prisma.user.findUnique({ where: { email: normalizedEmail } });
+          if (existing && existing.id !== staff.userId) {
+            throw new ApiError(409, 'Another account is already using this email address.');
+          }
+          userPatch.email = normalizedEmail;
+        }
+      }
+      if (newPassword !== undefined && String(newPassword).length > 0) {
+        if (String(newPassword).length < 8) {
+          throw new ApiError(400, 'New password must be at least 8 characters.');
+        }
+        userPatch.password = await bcrypt.hash(String(newPassword), 12);
+        userPatch.refreshToken = null;
+      }
+
+      const staffPatch: Record<string, any> = {};
+      if (employeeCode !== undefined) {
+        staffPatch.employeeCode = employeeCode ? String(employeeCode).trim().toUpperCase() : null;
+      }
+
+      const updatedUser =
+        Object.keys(userPatch).length > 0
+          ? await prisma.user.update({
+              where: { id: staff.userId },
+              data: userPatch,
+              select: {
+                id: true,
+                firstName: true,
+                lastName: true,
+                email: true,
+                phone: true,
+                status: true,
+              },
+            })
+          : {
+              id: staff.user.id,
+              firstName: staff.user.firstName,
+              lastName: staff.user.lastName,
+              email: staff.user.email,
+              phone: staff.user.phone,
+              status: staff.user.status,
+            };
+
+      const updatedStaff =
+        Object.keys(staffPatch).length > 0
+          ? await prisma.busStaff.update({
+              where: { id: staffId },
+              data: staffPatch,
+            })
+          : staff;
+
+      res.json({
+        success: true,
+        message:
+          userPatch.password
+            ? 'Conductor profile updated and password reset.'
+            : 'Conductor details updated.',
+        data: { ...updatedStaff, user: updatedUser },
       });
     } catch (err) {
       next(err);

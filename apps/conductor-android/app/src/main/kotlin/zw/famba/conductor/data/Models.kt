@@ -195,6 +195,10 @@ data class ScanTicketSnapshotDto(
   val destinationStopName: String = "",
   val boardedAt: String? = null,
   val boardedStopName: String? = null,
+  val expectedRouteName: String? = null,
+  val expectedServiceDate: String? = null,
+  val expectedDepartureTime: String? = null,
+  val expectedTripCode: String? = null,
 )
 
 @Serializable
