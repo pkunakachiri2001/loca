@@ -94,14 +94,13 @@ fun LoginScreen(
 
       Text(
         text = "Famba Conductor",
+        style = MaterialTheme.typography.displaySmall,
         color = Color.White,
-        fontSize = 26.sp,
-        fontWeight = FontWeight.Bold,
       )
       Text(
-        text = "On-Board Boarding & Ticket Scanner",
+        text = "On-Board Boarding & Ticket Scanner • v1.4",
+        style = MaterialTheme.typography.bodyMedium,
         color = Color.White.copy(alpha = 0.72f),
-        fontSize = 14.sp,
       )
 
       Spacer(modifier = Modifier.height(28.dp))

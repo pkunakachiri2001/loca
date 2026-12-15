@@ -11,11 +11,13 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.clickable
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -33,9 +35,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -53,8 +53,8 @@ fun CameraQrScannerView(
   isPaused: Boolean,
   onQrScanned: (String) -> Unit,
   modifier: Modifier = Modifier,
+  topOverlay: @Composable BoxScope.() -> Unit = {},
 ) {
-  val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
   val latestPaused by rememberUpdatedState(isPaused)
   val latestOnScan by rememberUpdatedState(onQrScanned)
@@ -86,10 +86,9 @@ fun CameraQrScannerView(
     }
   }
 
+  // Edge-to-edge full-bleed viewfinder (no outer rounded box margins)
   Box(
-    modifier = modifier
-      .clip(RoundedCornerShape(20.dp))
-      .background(FambaSlateDark),
+    modifier = modifier.background(FambaSlateDark),
   ) {
     AndroidView(
       factory = { ctx ->
@@ -154,13 +153,13 @@ fun CameraQrScannerView(
       modifier = Modifier.fillMaxSize(),
     )
 
-    // Targeting frame overlay
+    // Crisp Emerald Targeting Reticle Overlay
     Canvas(modifier = Modifier.fillMaxSize()) {
       val boxSize = size.minDimension * 0.62f
       val left = (size.width - boxSize) / 2f
       val top = (size.height - boxSize) / 2f
-      val corner = 32.dp.toPx()
-      val stroke = 4.dp.toPx()
+      val corner = 34.dp.toPx()
+      val stroke = 4.5.dp.toPx()
       val frameColor = if (isPaused) Color.White.copy(alpha = 0.4f) else FambaEmeraldBright
 
       // Top-left
@@ -177,38 +176,42 @@ fun CameraQrScannerView(
       drawLine(frameColor, Offset(left + boxSize, top + boxSize), Offset(left + boxSize, top + boxSize - corner), stroke, StrokeCap.Round)
     }
 
-    // Flashlight toggle pill
+    // Floating top overlay (e.g. boarding stop pills)
+    topOverlay()
+
+    // Bottom HUD row: subtle guidance pill + flashlight toggle pill at bottom-right
     Box(
       modifier = Modifier
-        .align(Alignment.TopEnd)
-        .padding(12.dp)
+        .align(Alignment.BottomStart)
+        .padding(14.dp)
         .clip(RoundedCornerShape(999.dp))
-        .background(if (torchEnabled) FambaEmeraldBright else Color.Black.copy(alpha = 0.65f))
+        .background(Color.Black.copy(alpha = 0.60f))
+        .padding(horizontal = 12.dp, vertical = 7.dp),
+    ) {
+      Text(
+        text = if (isPaused) "Scanner paused" else "Align passenger QR inside frame",
+        style = MaterialTheme.typography.bodySmall,
+        color = Color.White,
+        maxLines = 1,
+        softWrap = false,
+      )
+    }
+
+    Box(
+      modifier = Modifier
+        .align(Alignment.BottomEnd)
+        .padding(14.dp)
+        .clip(RoundedCornerShape(999.dp))
+        .background(if (torchEnabled) FambaEmeraldBright else Color.Black.copy(alpha = 0.68f))
         .clickable { torchEnabled = !torchEnabled }
         .padding(horizontal = 14.dp, vertical = 8.dp),
     ) {
       Text(
         text = if (torchEnabled) "Light: ON" else "Light: OFF",
+        style = MaterialTheme.typography.labelMedium,
         color = Color.White,
-        fontSize = 12.sp,
-        fontWeight = FontWeight.Bold,
-      )
-    }
-
-    // Prompt pill at bottom of viewfinder
-    Box(
-      modifier = Modifier
-        .align(Alignment.BottomCenter)
-        .padding(bottom = 12.dp)
-        .clip(RoundedCornerShape(999.dp))
-        .background(Color.Black.copy(alpha = 0.6f))
-        .padding(horizontal = 14.dp, vertical = 6.dp),
-    ) {
-      Text(
-        text = if (isPaused) "Scanner paused" else "Point camera at passenger QR pass",
-        color = Color.White,
-        fontSize = 12.sp,
-        fontWeight = FontWeight.Medium,
+        maxLines = 1,
+        softWrap = false,
       )
     }
   }

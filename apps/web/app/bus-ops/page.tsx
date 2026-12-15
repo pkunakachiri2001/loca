@@ -1671,6 +1671,24 @@ export default function BusOperatorPortalPage() {
           </div>
         </div>
 
+        {usingPreviewMode && (
+          <div className="mb-5 px-4 py-3 rounded-2xl bg-amber-50 border border-amber-300 text-amber-900 text-xs font-semibold flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+              <span>
+                Unable to reach the live server — changes made here are saved only in this browser and will not sync to conductor phones until reconnected.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={syncData}
+              className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold transition"
+            >
+              Retry Connection
+            </button>
+          </div>
+        )}
+
         {toast && (
           <div className="mb-5 px-4 py-3 rounded-2xl bg-[#E6F4F1] border border-[#B2E3D8] text-[#008767] text-xs font-bold flex items-center justify-between">
             <span>{toast}</span>

@@ -242,6 +242,25 @@ class SqliteConductorStore(context: Context) :
     )
   }
 
+  override fun getCachedManifestTripIds(): Set<String> {
+    val ids = mutableSetOf<String>()
+    readableDatabase.rawQuery("SELECT trip_id FROM cached_manifests", null).use { cursor ->
+      while (cursor.moveToNext()) {
+        ids.add(cursor.getString(0))
+      }
+    }
+    return ids
+  }
+
+  override fun updateManifestTripStatus(tripId: String, status: String) {
+    val existing = getManifest(tripId) ?: return
+    val updatedTrip = existing.trip.copy(status = status)
+    val values = ContentValues().apply {
+      put("trip_json", json.encodeToString(ManifestTripDto.serializer(), updatedTrip))
+    }
+    writableDatabase.update("cached_manifests", values, "trip_id = ?", arrayOf(tripId))
+  }
+
   override fun findTicketByQrOrCode(tripId: String, rawInput: String): ManifestTicketDto? {
     val trimmed = rawInput.trim()
     val upper = trimmed.uppercase()
@@ -353,6 +372,15 @@ class SqliteConductorStore(context: Context) :
     readableDatabase.rawQuery(
       "SELECT COUNT(1) FROM pending_scans WHERE trip_id = ? AND synced = 0",
       arrayOf(tripId),
+    ).use { cursor ->
+      return if (cursor.moveToFirst()) cursor.getInt(0) else 0
+    }
+  }
+
+  override fun getTotalUnsyncedScanCount(): Int {
+    readableDatabase.rawQuery(
+      "SELECT COUNT(1) FROM pending_scans WHERE synced = 0",
+      null,
     ).use { cursor ->
       return if (cursor.moveToFirst()) cursor.getInt(0) else 0
     }

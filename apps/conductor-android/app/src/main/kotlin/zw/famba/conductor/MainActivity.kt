@@ -89,6 +89,17 @@ class MainActivity : ComponentActivity() {
             onSyncPending = { vm.syncPendingScansNow() },
             onRefreshManifest = { vm.refreshActiveManifest() },
             onToggleOffline = { offline -> vm.toggleOfflineMode(offline) },
+            onClearInfoBanner = { vm.clearInfoBanner() },
+            onMarkDelayed = { vm.markTripDelayed() },
+            onDepartNextStop = { vm.departCurrentStopToNext() },
+            onCompleteTrip = { vm.completeActiveTrip() },
+            onDismissLatePrompt = { vm.dismissLateDeparturePrompt() },
+            onApproveLateOrigin = {
+              vm.approvePendingLateOriginScan { isValid ->
+                FeedbackHelper.playScanFeedback(context, isValid)
+              }
+            },
+            onRejectLateOrigin = { vm.rejectPendingLateOriginScan() },
           )
         }
       }

@@ -63,6 +63,17 @@ const router = Router();
 const DEFAULT_HOLD_MINUTES = 10;
 const DEFAULT_RESCHEDULE_CUTOFF_MINUTES = 120;
 const DEFAULT_BOOKING_CUTOFF_MINUTES = 15;
+const PRE_BOARDING_OPEN_MINUTES = 120; // DEC-27: boarding opens 2 hours before departure
+const POST_ARRIVAL_AUTO_CLOSE_MINUTES = 240; // DEC-27: auto-close 4 hours past estimated arrival
+
+function formatHarareTime12h(date: Date): string {
+  return `${new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Africa/Harare',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  }).format(date)} CAT`;
+}
 
 async function getCompanyPaymentConfig(companyId: string) {
   if (!prisma.busPaymentConfig) return null;
@@ -346,6 +357,8 @@ async function resolveScanVerdict(params: {
   scannedAt?: Date;
   deviceId?: string;
   clientScanId?: string;
+  lateOriginOverride?: boolean;
+  auditNote?: string;
 }) {
   const {
     trip,
@@ -357,10 +370,47 @@ async function resolveScanVerdict(params: {
     scannedAt = new Date(),
     deviceId,
     clientScanId,
+    lateOriginOverride = false,
+    auditNote,
   } = params;
 
   if (trip.status === 'CANCELLED') {
     throw new ApiError(400, 'This departure has been cancelled. Do not board passengers.');
+  }
+  if (trip.status === 'COMPLETED' && !wasOffline) {
+    throw new ApiError(400, 'This trip has already been completed. Boarding is closed.');
+  }
+
+  // DEC-27 Smart Time Guardrails on live scans (2h pre-boarding open; 4h post-arrival hard auto-close)
+  if (!wasOffline) {
+    const depMs = trip.departureTime ? new Date(trip.departureTime).getTime() : 0;
+    const arrMs = trip.estimatedArrivalTime
+      ? new Date(trip.estimatedArrivalTime).getTime()
+      : depMs > 0
+      ? depMs + 360 * 60_000
+      : 0;
+    const scanMs = scannedAt.getTime();
+
+    if (depMs > 0 && scanMs < depMs - PRE_BOARDING_OPEN_MINUTES * 60_000) {
+      const opensAt = new Date(depMs - PRE_BOARDING_OPEN_MINUTES * 60_000);
+      throw new ApiError(
+        400,
+        `Boarding has not opened yet. Scanning opens 2 hours before departure (at ${formatHarareTime12h(opensAt)}).`
+      );
+    }
+
+    if (arrMs > 0 && scanMs > arrMs + POST_ARRIVAL_AUTO_CLOSE_MINUTES * 60_000) {
+      if (trip.status !== 'COMPLETED') {
+        await prisma.busTrip.update({
+          where: { id: trip.id },
+          data: { status: 'COMPLETED' },
+        });
+      }
+      throw new ApiError(
+        400,
+        'This departure has ended (more than 4 hours past scheduled arrival). Boarding is closed.'
+      );
+    }
   }
 
   const trimmed = (rawInput || '').trim();
@@ -584,11 +634,19 @@ async function resolveScanVerdict(params: {
         notes: conflictNote,
       },
     });
+    const boardedHarareTime = ticket.boardedAt
+      ? `${new Intl.DateTimeFormat('en-US', {
+          timeZone: 'Africa/Harare',
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: true,
+        }).format(new Date(ticket.boardedAt))} CAT`
+      : 'earlier';
     return {
       ok: false,
       result: 'ALREADY_BOARDED',
       conflict: wasOffline,
-      message: `DUPLICATE TICKET — Already boarded at ${ticket.boardedStopName || ticket.originStopName} (${ticket.boardedAt ? new Date(ticket.boardedAt).toLocaleTimeString() : 'earlier'}).`,
+      message: `Already boarded at ${ticket.boardedStopName || ticket.originStopName} (${boardedHarareTime}).`,
       ticket: {
         id: ticket.id,
         ticketCode: ticket.ticketCode,
@@ -616,8 +674,20 @@ async function resolveScanVerdict(params: {
 
   await prisma.busTrip.update({
     where: { id: trip.id },
-    data: { manifestVersion: (trip.manifestVersion || 1) + 1 },
+    data: {
+      manifestVersion: (trip.manifestVersion || 1) + 1,
+      ...(trip.status === 'SCHEDULED' ? { status: 'BOARDING' } : {}),
+    },
   });
+
+  const combinedNotes = [
+    lateOriginOverride
+      ? `LATE_ORIGIN_ADMITTED: origin=${ticket.originStopName}, boardedAt=${stopName || 'en-route'}`
+      : null,
+    auditNote ? String(auditNote).trim() : null,
+  ]
+    .filter(Boolean)
+    .join(' | ') || null;
 
   await prisma.ticketScanLog.create({
     data: {
@@ -632,6 +702,7 @@ async function resolveScanVerdict(params: {
       wasOffline,
       deviceId,
       stopName: stopName || ticket.originStopName,
+      notes: combinedNotes,
     },
   });
 
@@ -3710,11 +3781,36 @@ router.get(
           },
         });
 
+        const todayHarareIso = new Date(Date.now() + 2 * 3600_000).toISOString().slice(0, 10);
+        const nowMs = Date.now();
+        const isRelevantConductorTrip = (t: any) => {
+          if (!t || t.status === 'CANCELLED' || t.status === 'COMPLETED') return false;
+          const tripDateIso = formatIsoDate(t.serviceDate);
+          if (tripDateIso >= todayHarareIso) return true;
+          // Keep an overnight trip from yesterday only if actively boarding/in-transit within 4h of arrival
+          if (t.status === 'BOARDING' || t.status === 'DEPARTED') {
+            const arrMs = t.estimatedArrivalTime ? new Date(t.estimatedArrivalTime).getTime() : 0;
+            return arrMs > 0 && nowMs <= arrMs + 4 * 3600_000;
+          }
+          return false;
+        };
+
         const assignedTrips = assignments
           .map((a: any) => a.trip)
-          .filter((t: any) => t && t.status !== 'CANCELLED')
+          .filter(isRelevantConductorTrip)
+          .sort((a: any, b: any) => new Date(a.departureTime).getTime() - new Date(b.departureTime).getTime())
           .map((t: any) => ({
             ...t,
+            route: t.route
+              ? {
+                  ...t.route,
+                  stops: (t.route.stops || []).map((s: any) => ({
+                    ...s,
+                    stopName: s.stopName || s.cityName,
+                    city: s.city || s.cityName,
+                  })),
+                }
+              : t.route,
             counts: {
               paid: (t.tickets || []).filter((x: any) => ['PAID', 'BOARDED', 'ALIGHTED'].includes(x.status)).length,
               boarded: (t.tickets || []).filter((x: any) => ['BOARDED', 'ALIGHTED'].includes(x.status)).length,
@@ -3727,6 +3823,7 @@ router.get(
 
       // Operator/Admin viewing their company's active trips
       const companyId = await resolveOperatorCompanyId(req);
+      const todayHarareIso = new Date(Date.now() + 2 * 3600_000).toISOString().slice(0, 10);
       const trips = await prisma.busTrip.findMany({
         where: { companyId, status: { in: ['SCHEDULED', 'BOARDING', 'DEPARTED'] } },
         include: {
@@ -3737,10 +3834,25 @@ router.get(
         orderBy: { departureTime: 'asc' },
       });
 
+      const relevantTrips = trips.filter((t: any) => {
+        const tripDateIso = formatIsoDate(t.serviceDate);
+        return tripDateIso >= todayHarareIso || t.status === 'BOARDING' || t.status === 'DEPARTED';
+      });
+
       res.json({
         success: true,
-        data: trips.map((t: any) => ({
+        data: relevantTrips.map((t: any) => ({
           ...t,
+          route: t.route
+            ? {
+                ...t.route,
+                stops: (t.route.stops || []).map((s: any) => ({
+                  ...s,
+                  stopName: s.stopName || s.cityName,
+                  city: s.city || s.cityName,
+                })),
+              }
+            : t.route,
           counts: {
             paid: (t.tickets || []).filter((x: any) => ['PAID', 'BOARDED', 'ALIGHTED'].includes(x.status)).length,
             boarded: (t.tickets || []).filter((x: any) => ['BOARDED', 'ALIGHTED'].includes(x.status)).length,
@@ -3804,6 +3916,7 @@ router.get(
             tripCode: trip.tripCode,
             serviceDate: formatIsoDate(trip.serviceDate),
             departureTime: trip.departureTime,
+            estimatedArrivalTime: trip.estimatedArrivalTime,
             status: trip.status,
             onlineSeatCap: trip.onlineSeatCap,
             totalCapacity: trip.totalCapacity,
@@ -3828,6 +3941,88 @@ router.get(
   }
 );
 
+router.patch(
+  '/conductor/trips/:tripId/lifecycle',
+  authenticate,
+  authorize('BUS_CONDUCTOR', 'BUS_OPERATOR', 'ADMIN'),
+  async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const { trip } = await assertConductorTripAccess(req, req.params.tripId);
+      const action = String(req.body?.action || '').toUpperCase();
+      const delayMinutes = req.body?.delayMinutes ? Number(req.body.delayMinutes) : null;
+      const stopName = req.body?.stopName ? String(req.body.stopName).trim() : null;
+      const note = req.body?.note ? String(req.body.note).trim() : null;
+
+      if (trip.status === 'CANCELLED') {
+        throw new ApiError(400, 'This departure has been cancelled.');
+      }
+
+      if (!['START_BOARDING', 'MARK_DELAYED', 'ADVANCE_STOP', 'COMPLETE_TRIP'].includes(action)) {
+        throw new ApiError(400, 'Invalid lifecycle action.');
+      }
+
+      let nextStatus = trip.status;
+      if (action === 'START_BOARDING') {
+        if (trip.status === 'COMPLETED') {
+          throw new ApiError(400, 'This trip is already completed.');
+        }
+        const depMs = trip.departureTime ? new Date(trip.departureTime).getTime() : 0;
+        if (depMs > 0 && Date.now() < depMs - PRE_BOARDING_OPEN_MINUTES * 60_000) {
+          const opensAt = new Date(depMs - PRE_BOARDING_OPEN_MINUTES * 60_000);
+          throw new ApiError(
+            400,
+            `Boarding opens 2 hours before departure (at ${formatHarareTime12h(opensAt)}).`
+          );
+        }
+        nextStatus = 'BOARDING';
+      } else if (action === 'MARK_DELAYED') {
+        if (trip.status === 'COMPLETED') {
+          throw new ApiError(400, 'This trip is already completed.');
+        }
+        if (trip.status === 'SCHEDULED') nextStatus = 'BOARDING';
+      } else if (action === 'ADVANCE_STOP') {
+        if (trip.status === 'COMPLETED') {
+          throw new ApiError(400, 'This trip is already completed.');
+        }
+        nextStatus = 'DEPARTED';
+      } else if (action === 'COMPLETE_TRIP') {
+        nextStatus = 'COMPLETED';
+      }
+
+      const updated = await prisma.busTrip.update({
+        where: { id: trip.id },
+        data: {
+          status: nextStatus,
+          manifestVersion: (trip.manifestVersion || 1) + 1,
+        },
+      });
+
+      logger.info(
+        `[BusTripLifecycle] trip=${trip.tripCode} action=${action} status=${nextStatus} stop=${stopName || '-'} delay=${delayMinutes ?? '-'} note=${note || '-'}`
+      );
+
+      res.json({
+        success: true,
+        message:
+          action === 'COMPLETE_TRIP'
+            ? 'Trip marked completed. Boarding is now closed.'
+            : action === 'MARK_DELAYED'
+            ? 'Delay recorded. Boarding remains open.'
+            : action === 'ADVANCE_STOP'
+            ? `Bus departed — active stop updated${stopName ? ` to ${stopName}` : ''}.`
+            : 'Boarding started.',
+        data: {
+          tripId: updated.id,
+          status: updated.status,
+          manifestVersion: updated.manifestVersion,
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
 router.post(
   '/conductor/trips/:tripId/scan',
   authenticate,
@@ -3835,7 +4030,7 @@ router.post(
   async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       const { trip, staffId } = await assertConductorTripAccess(req, req.params.tripId);
-      const { qrToken, ticketCode, stopName, deviceId, clientScanId } = req.body;
+      const { qrToken, ticketCode, stopName, deviceId, clientScanId, lateOriginOverride, auditNote } = req.body;
       const verdict = await resolveScanVerdict({
         trip,
         rawInput: qrToken || ticketCode,
@@ -3845,6 +4040,8 @@ router.post(
         wasOffline: false,
         deviceId,
         clientScanId,
+        lateOriginOverride: Boolean(lateOriginOverride),
+        auditNote,
       });
 
       res.json({ success: true, data: { ...verdict, valid: Boolean(verdict.ok) } });
@@ -3868,6 +4065,8 @@ router.post(
         scannedAt?: string;
         stopName?: string;
         deviceId?: string;
+        lateOriginOverride?: boolean;
+        auditNote?: string;
       }> = Array.isArray(req.body?.scans) ? req.body.scans : [];
 
       // Sort chronologically so earlier genuine scans always beat later duplicate screenshots
@@ -3889,6 +4088,8 @@ router.post(
           scannedAt: s.scannedAt ? new Date(s.scannedAt) : new Date(),
           deviceId: s.deviceId,
           clientScanId: s.clientScanId,
+          lateOriginOverride: Boolean(s.lateOriginOverride),
+          auditNote: s.auditNote,
         });
         results.push({ clientScanId: s.clientScanId || null, ...verdict, valid: Boolean(verdict.ok) });
       }
