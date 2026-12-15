@@ -19,9 +19,9 @@ const schema = z.object({
 type FormData = z.infer<typeof schema>;
 
 const DEMO_ACCOUNTS = [
-  { label: 'Bus Passenger', email: 'john.doe@example.com', role: 'Passenger' },
+  { label: 'Bus Passenger', email: 'passenger@famba.co.zw', role: 'Passenger' },
   { label: 'Car Importer', email: 'importer.tariro@example.com', role: 'Importer' },
-  { label: 'Bus Operator', email: 'ops@intercape-zw.famba.co.zw', role: 'Bus Ops' },
+  { label: 'Bus Operator', email: 'ops@zimexpress.co.zw', role: 'Bus Ops' },
   { label: 'Conductor', email: 'conductor.tapiwa@famba.co.zw', role: 'Scanner' },
   { label: 'Dealership CRM', email: 'harare.motors@famba.co.zw', role: 'Provider' },
   { label: 'Insurer (Zimnat)', email: 'zimnat.underwriter@famba.co.zw', role: 'Insurer' },
@@ -62,6 +62,21 @@ const DEMO_USERS_MAP: Record<string, any> = {
     isEmailVerified: true,
     loyaltyPoints: 0,
   },
+  'ops@zimexpress.co.zw': {
+    id: 'demo-bus-operator-1',
+    email: 'ops@zimexpress.co.zw',
+    firstName: 'Blessing',
+    lastName: 'Chikwanda',
+    role: 'BUS_OPERATOR',
+    isEmailVerified: true,
+    loyaltyPoints: 0,
+    company: {
+      id: 'demo-bus-company-1',
+      name: 'ZimExpress Coaches',
+      slug: 'zimexpress-coaches',
+      status: 'VERIFIED',
+    },
+  },
   'ops@intercape-zw.famba.co.zw': {
     id: 'demo-bus-operator-1',
     email: 'ops@intercape-zw.famba.co.zw',
@@ -94,6 +109,16 @@ const DEMO_USERS_MAP: Record<string, any> = {
     role: 'ADMIN',
     isEmailVerified: true,
     loyaltyPoints: 0,
+  },
+  'passenger@famba.co.zw': {
+    id: 'demo-customer-1',
+    email: 'passenger@famba.co.zw',
+    firstName: 'John',
+    lastName: 'Doe',
+    role: 'CUSTOMER',
+    customerPersona: 'PASSENGER',
+    isEmailVerified: true,
+    loyaltyPoints: 50,
   },
   'john.doe@example.com': {
     id: 'demo-customer-1',
@@ -178,10 +203,13 @@ function LoginContent() {
       const currentPersona = useAuthStore.getState().user?.customerPersona;
       handleSuccessRedirect(user.role, currentPersona);
     } catch (err: any) {
-      // Local preview fallback if API backend is offline
+      // Only fall back to local preview demo login when the API backend is actually unreachable (network/502/503),
+      // never on a real 401 credential mismatch from the live server.
+      const status = err?.response?.status;
+      const isBackendUnavailable = !status || status === 502 || status === 503 || status === 504;
       const normalizedEmail = data.email.toLowerCase().trim();
       const mockUser = DEMO_USERS_MAP[normalizedEmail];
-      if (mockUser && data.password === 'Password123!') {
+      if (isBackendUnavailable && mockUser && data.password === 'Password123!') {
         setAuth(mockUser, 'demo-token-famba-preview');
         handleSuccessRedirect(mockUser.role, mockUser.customerPersona);
         return;

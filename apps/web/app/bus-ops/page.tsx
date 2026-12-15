@@ -289,23 +289,47 @@ export default function BusOperatorPortalPage() {
 
   useEffect(() => {
     const activeRoutes = state.routes.filter((r) => r.isActive);
-    if (!newRule.routeId && activeRoutes[0]) {
-      const firstRoute = activeRoutes[0];
-      const freeBus = state.buses.find(
-        (b) => b.isActive && !state.scheduleRules.some((r) => r.isActive && r.busId === b.id)
-      );
-      const freeConductor = state.conductors.find(
-        (c) => c.isActive && !state.scheduleRules.some((r) => r.isActive && r.defaultConductorId === c.id)
-      );
-      setNewRule((prev) => ({
-        ...prev,
-        routeId: firstRoute.id,
-        returnRouteId: prev.returnRouteId || firstRoute.reverseRouteId || '',
-        busId: prev.busId || freeBus?.id || state.buses[0]?.id || '',
-        defaultConductorId: prev.defaultConductorId || freeConductor?.id || '',
-      }));
-    }
-  }, [state.routes, state.buses, state.conductors, state.scheduleRules, newRule.routeId]);
+    const activeBuses = state.buses.filter((b) => b.isActive);
+    const activeConductors = state.conductors.filter((c) => c.isActive);
+
+    const routeValid = activeRoutes.some((r) => r.id === newRule.routeId);
+    const busValid = activeBuses.some((b) => b.id === newRule.busId);
+    const returnRouteValid = !newRule.returnRouteId || activeRoutes.some((r) => r.id === newRule.returnRouteId);
+    const conductorValid = !newRule.defaultConductorId || activeConductors.some((c) => c.id === newRule.defaultConductorId);
+
+    if (routeValid && busValid && returnRouteValid && conductorValid) return;
+
+    const resolvedRoute = routeValid
+      ? activeRoutes.find((r) => r.id === newRule.routeId) || null
+      : activeRoutes[0] || null;
+    const freeBus = activeBuses.find(
+      (b) => !state.scheduleRules.some((r) => r.isActive && r.busId === b.id)
+    );
+    const freeConductor = activeConductors.find(
+      (c) => !state.scheduleRules.some((r) => r.isActive && r.defaultConductorId === c.id)
+    );
+
+    setNewRule((prev) => ({
+      ...prev,
+      routeId: routeValid ? prev.routeId : resolvedRoute?.id || '',
+      returnRouteId: returnRouteValid
+        ? prev.returnRouteId
+        : resolvedRoute?.reverseRouteId || '',
+      busId: busValid ? prev.busId : freeBus?.id || activeBuses[0]?.id || '',
+      defaultConductorId: conductorValid
+        ? prev.defaultConductorId
+        : freeConductor?.id || '',
+    }));
+  }, [
+    state.routes,
+    state.buses,
+    state.conductors,
+    state.scheduleRules,
+    newRule.routeId,
+    newRule.busId,
+    newRule.returnRouteId,
+    newRule.defaultConductorId,
+  ]);
 
   // Auto-select linked reverse route & suggested return departure time when route/mode/time changes
   const selectedNewRuleRoute = useMemo(
